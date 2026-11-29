@@ -1,0 +1,8 @@
+{
+  "name": "音律黑块 · Rhythm Tiles",
+  "description": "Android 触控别踩白块节奏游戏：支持根据传入音乐自动分析节拍并生成成比率的复合节奏模块、自适应动态背景风格，以及 Google Lyria AI 音乐生成接口适配。",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

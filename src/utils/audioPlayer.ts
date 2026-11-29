@@ -1,0 +1,286 @@
+import { getBlueprintById, synthesizeTrackPcm } from '../game/synthLibrary';
+
+export class RhythmAudioPlayer {
+  private ctx: AudioContext | null = null;
+  private masterGain: GainNode | null = null;
+  private musicGain: GainNode | null = null;
+  private sfxGain: GainNode | null = null;
+  private analyser: AnalyserNode | null = null;
+
+  private activeSource: AudioBufferSourceNode | null = null;
+  private activeBuffer: AudioBuffer | null = null;
+  private frequencyBins: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(64));
+
+  private startedAtCtxTime = 0;
+  private offsetSec = 0;
+  private isPlaying = false;
+  private muted = false;
+
+  private synthCache = new Map<string, AudioBuffer>();
+
+  public ensureContext(): AudioContext {
+    if (!this.ctx) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext })
+          .webkitAudioContext;
+      this.ctx = new AudioCtx();
+
+      this.masterGain = this.ctx.createGain();
+      this.masterGain.gain.value = this.muted ? 0 : 0.9;
+
+      this.musicGain = this.ctx.createGain();
+      this.musicGain.gain.value = 0.78;
+
+      this.sfxGain = this.ctx.createGain();
+      this.sfxGain.gain.value = 0.55;
+
+      this.analyser = this.ctx.createAnalyser();
+      this.analyser.fftSize = 128;
+      this.analyser.smoothingTimeConstant = 0.78;
+      this.frequencyBins = new Uint8Array(
+        new ArrayBuffer(this.analyser.frequencyBinCount),
+      );
+
+      this.musicGain.connect(this.analyser);
+      this.analyser.connect(this.masterGain);
+      this.sfxGain.connect(this.masterGain);
+      this.masterGain.connect(this.ctx.destination);
+    }
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume();
+    }
+    return this.ctx;
+  }
+
+  public setMuted(mute: boolean): void {
+    this.muted = mute;
+    if (this.masterGain && this.ctx) {
+      this.masterGain.gain.setTargetAtTime(mute ? 0 : 0.9, this.ctx.currentTime, 0.02);
+    }
+  }
+
+  public isMuted(): boolean {
+    return this.muted;
+  }
+
+  public getOrBuildBuiltinBuffer(synthTrackId: string): AudioBuffer {
+    const cached = this.synthCache.get(synthTrackId);
+    if (cached) return cached;
+
+    const ctx = this.ensureContext();
+    const bp = getBlueprintById(synthTrackId);
+    const sampleRate = 22050;
+    const pcm = bp ? synthesizeTrackPcm(bp, sampleRate) : new Float32Array(sampleRate * 10);
+    const buf = ctx.createBuffer(1, pcm.length, sampleRate);
+    buf.getChannelData(0).set(pcm);
+    this.synthCache.set(synthTrackId, buf);
+    return buf;
+  }
+
+  public async decodeArrayBuffer(arrayBuffer: ArrayBuffer): Promise<{
+    audioBuffer: AudioBuffer;
+    monoPcm: Float32Array;
+    sampleRate: number;
+  }> {
+    const ctx = this.ensureContext();
+    // Clone buffer because decodeAudioData detaches its input
+    const copy = arrayBuffer.slice(0);
+    const audioBuffer = await ctx.decodeAudioData(copy);
+
+    const length = audioBuffer.length;
+    const channels = audioBuffer.numberOfChannels;
+    const monoPcm = new Float32Array(length);
+    if (channels === 1) {
+      monoPcm.set(audioBuffer.getChannelData(0));
+    } else {
+      const ch0 = audioBuffer.getChannelData(0);
+      const ch1 = audioBuffer.getChannelData(1);
+      for (let i = 0; i < length; i++) {
+        monoPcm[i] = (ch0[i] + ch1[i]) * 0.5;
+      }
+    }
+
+    return {
+      audioBuffer,
+      monoPcm,
+      sampleRate: audioBuffer.sampleRate,
+    };
+  }
+
+  public async decodeDataUrl(dataUrl: string): Promise<{
+    audioBuffer: AudioBuffer;
+    monoPcm: Float32Array;
+    sampleRate: number;
+  }> {
+    const res = await fetch(dataUrl);
+    const ab = await res.arrayBuffer();
+    return this.decodeArrayBuffer(ab);
+  }
+
+  public startTrack(buffer: AudioBuffer, fromOffsetSec = 0): void {
+    const ctx = this.ensureContext();
+    this.stopSourceOnly();
+
+    this.activeBuffer = buffer;
+    this.offsetSec = Math.max(0, fromOffsetSec);
+
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(this.musicGain!);
+    src.start(0, this.offsetSec);
+
+    this.activeSource = src;
+    this.startedAtCtxTime = ctx.currentTime;
+    this.isPlaying = true;
+  }
+
+  public pauseTrack(): number {
+    if (!this.isPlaying || !this.ctx) return this.offsetSec;
+    const elapsed = this.ctx.currentTime - this.startedAtCtxTime;
+    this.offsetSec += Math.max(0, elapsed);
+    this.stopSourceOnly();
+    this.isPlaying = false;
+    return this.offsetSec;
+  }
+
+  public resumeTrack(): void {
+    if (this.isPlaying || !this.activeBuffer) return;
+    this.startTrack(this.activeBuffer, this.offsetSec);
+  }
+
+  public stopTrack(): void {
+    this.stopSourceOnly();
+    this.isPlaying = false;
+    this.offsetSec = 0;
+  }
+
+  private stopSourceOnly(): void {
+    if (this.activeSource) {
+      try {
+        this.activeSource.stop();
+        this.activeSource.disconnect();
+      } catch {
+        // Ignore already-stopped source errors
+      }
+      this.activeSource = null;
+    }
+  }
+
+  public getCurrentTimeSec(): number {
+    if (!this.isPlaying || !this.ctx) return this.offsetSec;
+    return this.offsetSec + Math.max(0, this.ctx.currentTime - this.startedAtCtxTime);
+  }
+
+  public getFrequencyData(): Uint8Array {
+    if (this.analyser && this.isPlaying) {
+      this.analyser.getByteFrequencyData(this.frequencyBins);
+    } else {
+      // Decay gently when paused/idle
+      for (let i = 0; i < this.frequencyBins.length; i++) {
+        this.frequencyBins[i] = Math.floor(this.frequencyBins[i] * 0.85);
+      }
+    }
+    return this.frequencyBins;
+  }
+
+  /**
+   * Plays a crisp harmonized piano/chime hit feedback scaled by lane and grade.
+   */
+  public playTileHitSfx(lane: number, grade: 'PERFECT' | 'GREAT' | 'GOOD'): void {
+    if (this.muted) return;
+    const ctx = this.ensureContext();
+    if (!this.sfxGain) return;
+
+    const lanePitches = [523.25, 587.33, 659.25, 783.99]; // C5, D5, E5, G5
+    const jitter = 1 + (Math.random() - 0.5) * 0.04;
+    const freq = (lanePitches[lane % 4] ?? 523.25) * jitter;
+
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = grade === 'PERFECT' ? 'triangle' : 'sine';
+    osc.frequency.setValueAtTime(freq, now);
+    osc.frequency.exponentialRampToValueAtTime(freq * 1.008, now + 0.08);
+
+    const peak = grade === 'PERFECT' ? 0.34 : grade === 'GREAT' ? 0.26 : 0.2;
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(peak, now + 0.008);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+
+    osc.connect(gain);
+    gain.connect(this.sfxGain);
+    osc.start(now);
+    osc.stop(now + 0.18);
+  }
+
+  public playWhiteTileErrorSfx(): void {
+    if (this.muted) return;
+    const ctx = this.ensureContext();
+    if (!this.sfxGain) return;
+
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(158, now);
+    osc.frequency.exponentialRampToValueAtTime(84, now + 0.22);
+
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.32, now + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+
+    osc.connect(gain);
+    gain.connect(this.sfxGain);
+    osc.start(now);
+    osc.stop(now + 0.26);
+  }
+
+  public playVictoryFanfare(): void {
+    if (this.muted) return;
+    const ctx = this.ensureContext();
+    if (!this.sfxGain) return;
+
+    const notes = [523.25, 659.25, 783.99, 1046.5];
+    const now = ctx.currentTime;
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      const t = now + idx * 0.09;
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.linearRampToValueAtTime(0.28, t + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
+      osc.connect(gain);
+      gain.connect(this.sfxGain!);
+      osc.start(t);
+      osc.stop(t + 0.48);
+    });
+  }
+
+  public playDefeatSting(): void {
+    if (this.muted) return;
+    const ctx = this.ensureContext();
+    if (!this.sfxGain) return;
+
+    const notes = [293.66, 261.63, 220.0];
+    const now = ctx.currentTime;
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      const t = now + idx * 0.14;
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.linearRampToValueAtTime(0.24, t + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.32);
+      osc.connect(gain);
+      gain.connect(this.sfxGain!);
+      osc.start(t);
+      osc.stop(t + 0.36);
+    });
+  }
+}
+
+export const audioPlayer = new RhythmAudioPlayer();

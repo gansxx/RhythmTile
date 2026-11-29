@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Non-blocking Git pre-push hook that spawns a detached cloud GitHub Actions monitor
+# logging run status, failing steps, and annotations into .git/action-watch.log.
+# Configured via: git config core.hooksPath .githooks
+
+set -euo pipefail
+
+REMOTE_NAME="${1:-origin}"
+REMOTE_URL="${2:-}"
+ZERO_SHA="0000000000000000000000000000000000000000"
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+LOG_FILE="${REPO_ROOT}/.git/action-watch.log"
+WATCHER_SCRIPT="${REPO_ROOT}/scripts/watch-github-action.mjs"
+
+if [ ! -f "$WATCHER_SCRIPT" ]; then
+  exit 0
+fi
+
+# Read pushed refs from stdin: <local_ref> <local_sha> <remote_ref> <remote_sha>
+PUSHED_SHA=""
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [ -n "${local_sha:-}" ] && [ "$local_sha" != "$ZERO_SHA" ]; then
+    PUSHED_SHA="$local_sha"
+  fi
+done
+
+if [ -z "$PUSHED_SHA" ]; then
+  PUSHED_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+fi
+
+if [ -z "$REMOTE_URL" ]; then
+  REMOTE_URL="$(git remote get-url "$REMOTE_NAME" 2>/dev/null || true)"
+fi
+
+if [ -z "$PUSHED_SHA" ] || [ -z "$REMOTE_URL" ]; then
+  exit 0
+fi
+
+# Only monitor GitHub remotes (or custom test GITHUB_API_BASE)
+if [[ "$REMOTE_URL" == *"github.com"* ]] || [ -n "${GITHUB_API_BASE:-}" ]; then
+  mkdir -p "$(dirname "$LOG_FILE")"
+  echo "[$(date -u +"%Y-%m-%dT%H:%M:%SZ")] [pre-push] Queued cloud Action monitor for ${REMOTE_NAME} (${PUSHED_SHA:0:8}) -> ${LOG_FILE}" >> "$LOG_FILE"
+  nohup node "$WATCHER_SCRIPT" \
+    --remote "$REMOTE_URL" \
+    --sha "$PUSHED_SHA" \
+    --log "$LOG_FILE" \
+    --initial-delay-ms "${ACTION_WATCH_DELAY_MS:-5000}" \
+    --poll-ms "${ACTION_WATCH_POLL_MS:-10000}" \
+    --max-attempts "${ACTION_WATCH_MAX_ATTEMPTS:-90}" \
+    >/dev/null 2>&1 &
+fi
+
+exit 0
