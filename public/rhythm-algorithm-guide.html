@@ -1,0 +1,890 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>音律黑块 · 音乐节拍分析与有理拍比转换算法手册</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-alt: #f0f3f7;
+      --ink: #0f172a;
+      --ink-muted: #475569;
+      --border: #e2e8f0;
+      --accent: #0f766e;
+      --accent-soft: #ccfbf1;
+      --amber: #b45309;
+      --amber-soft: #fef3c7;
+      --indigo: #3730a3;
+      --indigo-soft: #e0e7ff;
+      --rose: #be123c;
+      --rose-soft: #ffe4e6;
+      --code-bg: #0f172a;
+      --code-ink: #e2e8f0;
+      --radius: 12px;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 8px 24px rgba(15, 23, 42, 0.04);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.7;
+      font-size: 15px;
+    }
+
+    .layout {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 28px 20px 72px;
+    }
+
+    /* Header */
+    .hero {
+      background: linear-gradient(135deg, #0b132b 0%, #172554 55%, #0f766e 100%);
+      color: #f8fafc;
+      border-radius: 16px;
+      padding: 36px 36px 32px;
+      box-shadow: var(--shadow);
+      margin-bottom: 24px;
+    }
+    .hero-eyebrow {
+      display: inline-block;
+      font-size: 12px;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: #99f6e4;
+      font-weight: 600;
+      margin-bottom: 10px;
+    }
+    .hero h1 {
+      margin: 0 0 10px;
+      font-size: clamp(24px, 3.2vw, 34px);
+      line-height: 1.25;
+      font-weight: 700;
+    }
+    .hero p {
+      margin: 0 0 20px;
+      color: #cbd5e1;
+      max-width: 780px;
+      font-size: 15px;
+    }
+    .hero-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 13px;
+    }
+    .meta-tag {
+      background: rgba(255, 255, 255, 0.1);
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      padding: 4px 12px;
+      border-radius: 6px;
+      color: #f1f5f9;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    /* Quick Nav */
+    .toc {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 26px;
+      padding: 12px 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+    .toc a {
+      text-decoration: none;
+      color: var(--ink-muted);
+      font-size: 13.5px;
+      font-weight: 500;
+      padding: 5px 11px;
+      border-radius: 6px;
+      transition: background 0.15s, color 0.15s;
+    }
+    .toc a:hover {
+      background: var(--surface-alt);
+      color: var(--accent);
+    }
+
+    /* Cards & Sections */
+    .section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 26px 28px;
+      margin-bottom: 22px;
+      box-shadow: var(--shadow);
+    }
+    .section-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 12px;
+      margin-bottom: 18px;
+    }
+    .section-header h2 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .source-ref {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12.5px;
+      color: var(--accent);
+      background: #f0fdfa;
+      border: 1px solid #99f6e4;
+      padding: 2px 9px;
+      border-radius: 6px;
+    }
+
+    h3 {
+      margin: 20px 0 8px;
+      font-size: 16px;
+      color: #1e293b;
+    }
+    p { margin: 0 0 12px; }
+    ul { margin: 0 0 12px; padding-left: 20px; }
+    li { margin-bottom: 6px; }
+
+    /* Formula block */
+    .formula-box {
+      background: var(--code-bg);
+      color: var(--code-ink);
+      border-radius: 10px;
+      padding: 14px 18px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13.5px;
+      overflow-x: auto;
+      margin: 12px 0 16px;
+      line-height: 1.65;
+    }
+    .formula-box .comment { color: #94a3b8; }
+    .formula-box .hl { color: #5eead4; font-weight: 600; }
+    .formula-box .num { color: #fcd34d; }
+
+    /* Grids */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 16px;
+      margin-top: 12px;
+    }
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+    }
+    .mini-card {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .mini-card .label {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--ink-muted);
+      margin-bottom: 4px;
+    }
+    .mini-card .value {
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-bottom: 4px;
+    }
+    .mini-card .desc {
+      font-size: 13px;
+      color: var(--ink-muted);
+      margin: 0;
+    }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; margin: 12px 0; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      background: var(--surface-alt);
+      font-weight: 600;
+      color: #334155;
+      white-space: nowrap;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.9em;
+      background: #f1f5f9;
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: #0f172a;
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 5px;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .b-calm { background: var(--indigo-soft); color: var(--indigo); }
+    .b-groove { background: var(--amber-soft); color: var(--amber); }
+    .b-chorus { background: var(--accent-soft); color: var(--accent); }
+    .b-drop { background: var(--rose-soft); color: var(--rose); }
+
+    /* Callout */
+    .callout {
+      border-left: 4px solid var(--accent);
+      background: #f0fdfa;
+      padding: 12px 16px;
+      border-radius: 0 8px 8px 0;
+      margin: 14px 0;
+      font-size: 14px;
+    }
+    .callout strong { color: #115e59; }
+
+    /* SVG Container */
+    .diagram-wrap {
+      overflow-x: auto;
+      padding: 12px 4px;
+    }
+
+    /* Interactive Simulator */
+    .sim-controls {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 14px;
+      background: var(--surface-alt);
+      padding: 16px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      margin-bottom: 16px;
+    }
+    .sim-field label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 6px;
+      color: #334155;
+    }
+    .sim-field input[type="range"],
+    .sim-field select {
+      width: 100%;
+      accent-color: var(--accent);
+    }
+    .sim-field select {
+      padding: 6px 8px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      background: #fff;
+      font-size: 13.5px;
+    }
+    .sim-timeline {
+      display: flex;
+      gap: 6px;
+      align-items: stretch;
+      min-height: 76px;
+      padding: 12px;
+      background: #0f172a;
+      border-radius: 10px;
+      overflow-x: auto;
+    }
+    .sim-step {
+      border-radius: 7px;
+      padding: 8px 10px;
+      color: #f8fafc;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      min-width: 86px;
+      font-size: 12px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+    }
+    .sim-step.tap { background: #1e3a5f; }
+    .sim-step.hold { background: #0f766e; }
+    .sim-step.chord { background: #9a3412; }
+    .sim-step.clamped { border-color: #fbbf24; box-shadow: inset 0 0 0 1px #fbbf24; }
+    .sim-step .ratio { font-size: 14px; font-weight: 700; font-family: ui-monospace, monospace; white-space: nowrap; }
+    .sim-step .ms { color: #cbd5e1; font-size: 11.5px; white-space: nowrap; }
+
+    .footer {
+      text-align: center;
+      color: var(--ink-muted);
+      font-size: 13px;
+      margin-top: 28px;
+    }
+    @media print {
+      body { background: #fff; }
+      .section { box-shadow: none; break-inside: avoid; }
+      .toc { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <header class="hero">
+      <div class="hero-eyebrow">Rhythm Tiles · Music DSP &amp; Chart Generation Architecture</div>
+      <h1>音乐节拍检测与有理拍比转换算法手册</h1>
+      <p>
+        总结《音律黑块》音频解析引擎如何从原始 PCM 音频（WAV / MP3 / AI 合成曲目）中提取瞬态音头（Onset）、估计真实 BPM 与拍相位、切分乐句能量段落，并转换为严格锁定原拍有理比例（而非“一拍一块”）的可玩四轨黑块谱面与动态主题风格。
+      </p>
+      <div class="hero-meta">
+        <span class="meta-tag">src/game/audioAnalyzer.ts</span>
+        <span class="meta-tag">src/game/rhythmGenerator.ts</span>
+        <span class="meta-tag">src/game/themes.ts</span>
+        <span class="meta-tag">src/game/types.ts</span>
+      </div>
+    </header>
+
+    <nav class="toc" aria-label="章节导航">
+      <a href="#pipeline">1. 全链路数据流</a>
+      <a href="#onset">2. 多频段瞬态通量与 Onset</a>
+      <a href="#bpm">3. 自相关 BPM 与相位对齐</a>
+      <a href="#sections">4. 乐句能量分段</a>
+      <a href="#ratios">5. 有理拍比模块与防过载护栏</a>
+      <a href="#theme">6. 声学特征 → 背景主题</a>
+      <a href="#metrics">7. 数学校验指标</a>
+      <a href="#simulator">8. 交互式拍比模拟器</a>
+    </nav>
+
+    <!-- 1. Pipeline -->
+    <section class="section" id="pipeline">
+      <div class="section-header">
+        <h2>1. 全链路节拍转换流水线</h2>
+        <span class="source-ref">analyzePcmSamples() → generateProportionalChart()</span>
+      </div>
+      <div class="diagram-wrap">
+        <svg width="1020" height="148" viewBox="0 0 1020 148" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="音频节拍转换流程图">
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e" />
+            </marker>
+          </defs>
+          <!-- Boxes -->
+          <g font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif">
+            <rect x="6" y="24" width="150" height="96" rx="10" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.5" />
+            <text x="81" y="50" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">① PCM 解码分帧</text>
+            <text x="81" y="72" text-anchor="middle" font-size="11.5" fill="#475569">frame=1024, hop=512</text>
+            <text x="81" y="90" text-anchor="middle" font-size="11.5" fill="#475569">低/中/高三频能量</text>
+            <text x="81" y="108" text-anchor="middle" font-size="11" fill="#0f766e">RMS + ZCR + Flux</text>
+
+            <line x1="156" y1="72" x2="180" y2="72" stroke="#0f766e" stroke-width="2" marker-end="url(#arrow)" />
+
+            <rect x="184" y="24" width="156" height="96" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5" />
+            <text x="262" y="50" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">② Onset 与 BPM</text>
+            <text x="262" y="72" text-anchor="middle" font-size="11.5" fill="#475569">自适应局部阈值拾峰</text>
+            <text x="262" y="90" text-anchor="middle" font-size="11.5" fill="#475569">自相关 72~176 BPM</text>
+            <text x="262" y="108" text-anchor="middle" font-size="11" fill="#1d4ed8">24-bin 拍相位对齐</text>
+
+            <line x1="340" y1="72" x2="364" y2="72" stroke="#0f766e" stroke-width="2" marker-end="url(#arrow)" />
+
+            <rect x="368" y="24" width="156" height="96" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="1.5" />
+            <text x="446" y="50" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">③ 乐句能量分段</text>
+            <text x="446" y="72" text-anchor="middle" font-size="11.5" fill="#475569">4/8 拍动态滑窗</text>
+            <text x="446" y="90" text-anchor="middle" font-size="11.5" fill="#475569">相对能量 + 音头密度</text>
+            <text x="446" y="108" text-anchor="middle" font-size="11" fill="#b45309">calm/groove/chorus/drop</text>
+
+            <line x1="524" y1="72" x2="548" y2="72" stroke="#0f766e" stroke-width="2" marker-end="url(#arrow)" />
+
+            <rect x="552" y="24" width="176" height="96" rx="10" fill="#fdf2f8" stroke="#be123c" stroke-width="1.5" />
+            <text x="640" y="50" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">④ 有理拍比模块生成</text>
+            <text x="640" y="72" text-anchor="middle" font-size="11.5" fill="#475569">拍比 {1/4,1/3,1/2,2/3,1,3/2,2}</text>
+            <text x="640" y="90" text-anchor="middle" font-size="11.5" fill="#475569">倍率缩放 + ≥125ms 护栏</text>
+            <text x="640" y="108" text-anchor="middle" font-size="11" fill="#be123c">长按 / 强音双押 / 交替手</text>
+
+            <line x1="728" y1="72" x2="752" y2="72" stroke="#0f766e" stroke-width="2" marker-end="url(#arrow)" />
+
+            <rect x="756" y="24" width="256" height="96" rx="10" fill="#0f172a" stroke="#0f172a" stroke-width="1.5" />
+            <text x="884" y="50" text-anchor="middle" font-size="13" font-weight="700" fill="#f8fafc">⑤ 谱面输出与主题匹配</text>
+            <text x="884" y="72" text-anchor="middle" font-size="11.5" fill="#cbd5e1">四轨 RhythmTile[] + 节奏模块列表</text>
+            <text x="884" y="90" text-anchor="middle" font-size="11.5" fill="#5eead4">beatLockRatio / nonUniformityScore</text>
+            <text x="884" y="108" text-anchor="middle" font-size="11" fill="#fcd34d">自动匹配 4 种视觉背景主题</text>
+          </g>
+        </svg>
+      </div>
+      <div class="callout">
+        <strong>核心设计目标：</strong>避免简单的“一拍掉一个块”机械映射。系统以原曲真实拍周期 <code>B = 60 / BPM</code> 为基准，把音乐段落能量与实时 Onset 密度映射为<strong>小节对齐的有理拍比模块</strong>（切分、三连音、长按、双押与十六分疾走），让快段/高潮段自然更密集，同时通过最小间隔护栏保证手机端可玩性。
+      </div>
+    </section>
+
+    <!-- 2. Onset Detection -->
+    <section class="section" id="onset">
+      <div class="section-header">
+        <h2>2. PCM 分帧、三频滤波与多频段瞬态通量（Onset Flux）</h2>
+        <span class="source-ref">src/game/audioAnalyzer.ts · L62–L196</span>
+      </div>
+      <p>
+        对解码后的单声道 <code>Float32Array</code> PCM 采样，按固定窗口与步长分帧（<code>frameSize = 1024</code>，<code>hopSize = 512</code>，44.1 kHz 下帧步长 <code>hopSec ≈ 11.61 ms</code>），在纯 TypeScript 内用一阶 IIR 滤波器分离低频、中频与高频能量，不依赖重量级 FFT 库即可实时完成音乐分析。
+      </p>
+      <div class="formula-box">
+<span class="comment">// 1. 一阶低通 (~260 Hz 抓底鼓/贝斯) 与 一阶高通 (~1800 Hz 抓镲片/明亮度)</span>
+alphaLow  = dt / (1 / (2 * π * <span class="num">260</span>)  + dt)
+alphaHigh = (1 / (2 * π * <span class="num">1800</span>)) / (1 / (2 * π * <span class="num">1800</span>) + dt)
+
+<span class="comment">// 2. 每帧三频 RMS 能量</span>
+midE = max(<span class="num">0</span>, rms - <span class="num">0.5</span> * (lowE + highE))
+
+<span class="comment">// 3. 多频段半波整流瞬态通量（仅保留能量上升沿，加权强化底鼓与高频瞬态）</span>
+<span class="hl">Flux[f] = 1.45 * max(0, ΔlowE) + 1.00 * max(0, ΔmidE) + 1.25 * max(0, ΔhighE)</span>
+
+<span class="comment">// 4. 自适应峰值拾取（Onset Peak Picking）</span>
+条件1: normFlux[f] >= <span class="num">0.06</span> 且为 [f-2, f+2] 局部极大值
+条件2: normFlux[f] > localMean(±0.22s) * <span class="num">1.48</span> + <span class="num">0.035</span>
+条件3: 距上一个音头间隔 >= <span class="num">0.085s</span>（防同一打击音抖动重检）
+      </div>
+      <div class="grid-4">
+        <div class="mini-card">
+          <div class="label">帧长 / 帧移</div>
+          <div class="value">1024 / 512</div>
+          <p class="desc">50% 重叠率，兼顾低频分辨率与约 11.6ms 的瞬态时间精度。</p>
+        </div>
+        <div class="mini-card">
+          <div class="label">低频权重</div>
+          <div class="value">1.45× (&lt;260Hz)</div>
+          <p class="desc">强化 Kick/Bass 律动主拍，使 BPM 检测紧贴鼓点骨架。</p>
+        </div>
+        <div class="mini-card">
+          <div class="label">高频权重</div>
+          <div class="value">1.25× (&gt;1800Hz)</div>
+          <p class="desc">捕捉钢琴击弦、军鼓与 Hi-hat 细分瞬态，并参与亮度评估。</p>
+        </div>
+        <div class="mini-card">
+          <div class="label">最小音头间隔</div>
+          <div class="value">85 ms</div>
+          <p class="desc">相当于 176 BPM 下的 1/4 拍，过滤高频颤音误检。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. BPM & Phase -->
+    <section class="section" id="bpm">
+      <div class="section-header">
+        <h2>3. 自相关 BPM 估计与 24-Bin 相位对齐</h2>
+        <span class="source-ref">estimateBpmFromFlux() &amp; estimateBeatPhase() · L302–L389</span>
+      </div>
+      <div class="grid-2">
+        <div>
+          <h3>BPM 自相关 + 谐波加权</h3>
+          <p>
+            在 <code>72 ~ 176 BPM</code> 范围内对去直流后的瞬态包络 <code>centered[i] = max(0, normFlux[i] - 0.85 * mean)</code> 计算自相关序列 <code>rawCorr[lag]</code>。遍历整数 BPM 时，通过线性插值取得亚帧滞后相关值 <code>c1</code>，并融合 2 倍周期（双拍小节）与 0.5 倍周期（八分音符网格）谐波支持，同时乘以中心 <code>122 BPM</code> 的高斯速度先验，避免倍频/半频误判。
+          </p>
+        </div>
+        <div>
+          <h3>第一拍相位偏移（Phase Alignment）</h3>
+          <p>
+            求得基础拍周期 <code>B = 60 / detectedBpm</code> 后，将全部检测到的音头按 <code>t mod B</code> 投影到 <code>24</code> 个相位槽中，按 <code>onset.strength</code> 累加权重。权重最高的槽中心即为 <code>firstBeatOffsetSec</code>，后续生成的谱面起始时间严格对齐该拍网（并在开头留出 <code>≥ 2.6s</code> 的 <code>leadInSec</code> 缓冲）。
+          </p>
+        </div>
+      </div>
+      <div class="formula-box">
+<span class="hl">Score(bpm)</span> = ( c1(lag) + <span class="num">0.45</span> * corr(2 * lag) + <span class="num">0.20</span> * corr(0.5 * lag) ) * tempoPrior(bpm)
+tempoPrior(bpm) = <span class="num">0.86</span> + <span class="num">0.14</span> * exp( -0.5 * ((bpm - <span class="num">122</span>) / <span class="num">36</span>)² )
+
+<span class="comment">// 首拍网格对齐（leadInSec 默认 2.8s，下限 2.6s）</span>
+firstBeatGrid = firstBeatOffsetSec + ceil((leadInSec - firstBeatOffsetSec) / B) * B
+      </div>
+    </section>
+
+    <!-- 4. Sections -->
+    <section class="section" id="sections">
+      <div class="section-header">
+        <h2>4. 乐句能量分段与速度倍率映射</h2>
+        <span class="source-ref">src/game/audioAnalyzer.ts L205–L263 · rhythmGenerator.ts L164–L169</span>
+      </div>
+      <p>
+        音频按 <code>8 拍</code>（若曲长 <code>&lt; 24s</code> 则为 <code>4 拍</code>，且最短不低于 <code>3.2s</code>）划分为若干乐句段落。每段计算归一化相对能量 <code>relE = (meanE - minSecE) / max(0.08, maxSecE - minSecE)</code> 与瞬态密度 <code>density = 段落音头数 / 段落拍数</code>，分级映射到 4 种节奏强度与基础速度倍率：
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>段落强度</th>
+              <th>模块名称</th>
+              <th>判定阈值（相对能量 relE / 音头密度 density）</th>
+              <th>段落倍率</th>
+              <th>核心有理拍比特征</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="badge b-calm">calm</span></td>
+              <td>抒情长音模块</td>
+              <td>首段且 <code>relE &lt; 0.65</code>，或 <code>relE &lt; 0.20</code></td>
+              <td><code>0.75×</code></td>
+              <td><code>2</code> 长音、<code>3/2</code> 附点切分长按、<code>1/2</code> 轻过渡</td>
+            </tr>
+            <tr>
+              <td><span class="badge b-groove">groove</span></td>
+              <td>律动切分模块</td>
+              <td><code>0.20 ≤ relE &lt; 0.42</code>（且密度低于副歌线）</td>
+              <td><code>1.00×</code></td>
+              <td><code>2/3 + 1/3</code> 摇摆三连、<code>1/2</code> 双拍、<code>3/2</code> 长按、重音双押</td>
+            </tr>
+            <tr>
+              <td><span class="badge b-chorus">chorus</span></td>
+              <td>副歌倍速模块</td>
+              <td><code>relE ≥ 0.42</code> 或 <code>density ≥ 1.35 次/拍</code></td>
+              <td><code>1.25×</code></td>
+              <td><code>1/2</code> 密集倍速、<code>1/4</code> 局部突发、<code>2/3 + 1/3</code> 切分、双押重音</td>
+            </tr>
+            <tr>
+              <td><span class="badge b-drop">drop</span></td>
+              <td>高潮疾走模块</td>
+              <td><code>relE ≥ 0.72</code> 或 <code>density ≥ 1.85 次/拍</code></td>
+              <td><code>1.50×</code></td>
+              <td><code>1/4</code> 十六分疾走、<code>1/3</code> 三连音、<code>1/2</code> 连击与和弦爆点</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p style="color: var(--ink-muted); font-size: 13.5px;">
+        注：对于不足 2 段的短音频片段（如 10s–15s 导入测试曲），生成器会自动构建 <code>calm (0–35%) → groove (35–72%) → chorus (72–100%)</code> 三段渐进结构，确保短曲同样具备节奏起伏。
+      </p>
+    </section>
+
+    <!-- 5. Rational Ratios -->
+    <section class="section" id="ratios">
+      <div class="section-header">
+        <h2>5. 有理拍比模块算法、倍率护栏与四轨编排</h2>
+        <span class="source-ref">src/game/rhythmGenerator.ts · L19–L448</span>
+      </div>
+      <p>
+        每个模块内置 2 套 <strong>4 拍小节总和精确为整数</strong>（Bar-Aligned）的节奏动机（<code>barMotifs</code>）。每个 4 拍小节执行前，检查窗口内是否存在强真实音头（<code>onset.strength ≥ 0.58</code>）以动态切换动机变体。所有方块间隔均严格落在 7 元有理拍比集合内：
+      </p>
+      <div class="formula-box">
+<span class="comment">// 严格有理拍比集合（相对原曲拍周期 B = 60 / BPM）</span>
+RATIONAL_BEAT_RATIOS = { <span class="hl">1/4</span>, <span class="hl">1/3</span>, <span class="hl">1/2</span>, <span class="hl">2/3</span>, <span class="hl">1</span>, <span class="hl">3/2</span>, <span class="hl">2</span> }
+
+<span class="comment">// 用户节奏倍率 ratioScale ∈ {0.75, 1.0, 1.25, 1.5} 缩放与人机工程护栏</span>
+scaled = rawStep.beats / ratioScale
+<span class="hl">while (scaled * B &lt; 0.125s &amp;&amp; scaled &lt; 1.0)</span> {
+  scaled = scaled * <span class="num">2</span>   <span class="comment">// 超出手机双指极限时自动翻倍，仍锁定在 B 的有理拍比上！</span>
+}
+{ ratioKey, beats } = quantizeNearest(scaled, RATIONAL_BEAT_RATIOS)
+stepDurSec = max(<span class="num">0.10</span>, beats * B)
+      </div>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <div class="label">长按块 (Hold) 与 强音双押 (Chord)</div>
+          <p class="desc" style="margin-top: 6px;">
+            • <strong>长按块：</strong>动机标记 <code>hold</code> 且缩放后 <code>beats ≥ 1.0</code> 时生成，持续时间为 <code>0.72 × stepDurSec</code>。<br />
+            • <strong>双押和弦：</strong>非 <code>calm</code> 段落且 <code>beats ≥ 0.5</code> 时，动机标记 <code>chord</code> 或当前拍点 <code>±0.22B</code> 内存在强真实音头（<code>strength ≥ 0.76</code>）时触发，自动在对侧拇指区配对第二轨道。
+          </p>
+        </div>
+        <div class="mini-card">
+          <div class="label">四轨人机工程与滚动速度适配</div>
+          <p class="desc" style="margin-top: 6px;">
+            • <strong>防同轨连点：</strong>下一块永不重复上一轨道；高速细分（<code>beats ≤ 0.35</code>，即 1/4、1/3 拍）强制左右手交替（<code>[0,1] ↔ [2,3]</code>）；常规拍点 65% 概率优先相邻阶梯走位。<br />
+            • <strong>自适应下落时长：</strong><code>scrollSeconds = clamp((128 / max(75, BPM)) × 1.28, 0.95, 1.65)</code> 秒，慢歌不拖沓、快歌可读性强。
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. Theme Mapping -->
+    <section class="section" id="theme">
+      <div class="section-header">
+        <h2>6. 声学特征 → 动态背景风格自动切换</h2>
+        <span class="source-ref">selectThemeFromAudioFeatures() · src/game/themes.ts L183–L203</span>
+      </div>
+      <p>
+        分析器同时汇总全曲的 <code>bpm</code>、低频占比 <code>bassRatio</code>、频谱亮度/过零率融合值 <code>brightness</code>、平均能量 <code>averageEnergy</code> 与动态范围 <code>dynamicRange (P90 - P20)</code>，按优先级决策树自动匹配 4 套动态视觉主题：
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>优先级</th>
+              <th>判定条件</th>
+              <th>自动匹配主题</th>
+              <th>听感与视觉对应</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>1</td>
+              <td><code>bpm ≥ 134</code> 或 <code>(bassRatio ≥ 0.56 &amp;&amp; averageEnergy ≥ 0.44)</code></td>
+              <td><strong>黑曜脉冲</strong> (<code>obsidian-pulse</code>)</td>
+              <td>高能电子 / 重低音疾走 · 玄石翠绿光裂</td>
+            </tr>
+            <tr>
+              <td>2</td>
+              <td><code>brightness ≥ 0.44 &amp;&amp; bassRatio &lt; 0.44</code></td>
+              <td><strong>晴空琉璃</strong> (<code>cerulean-glass</code>)</td>
+              <td>清澈明亮（钢片琴/钟琴/轻流行）· 日光琉璃穹顶</td>
+            </tr>
+            <tr>
+              <td>3</td>
+              <td><code>115 ≤ bpm &lt; 134</code></td>
+              <td><strong>京都暮色</strong> (<code>amber-dusk</code>)</td>
+              <td>中速律动 / 暖调爵士摇摆 · 琥珀纸灯余晖</td>
+            </tr>
+            <tr>
+              <td>4 (默认)</td>
+              <td>其余抒情、古典、慢板曲目</td>
+              <td><strong>月夜墨韵</strong> (<code>ink-nocturne</code>)</td>
+              <td>舒缓夜曲 / 古典钢琴 · 深蓝墨彩与流金</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 7. Verification Metrics -->
+    <section class="section" id="metrics">
+      <div class="section-header">
+        <h2>7. 算法数学校验指标（防止退化为“一拍一块”）</h2>
+        <span class="source-ref">computeRatioMetrics() · src/game/rhythmGenerator.ts L454–L551</span>
+      </div>
+      <p>
+        每份生成的谱面都会经由 <code>computeRatioMetrics()</code> 对所有去重后的击打时间点计算相邻间隔 <code>Δt</code>，并输出可验证的数学指标（已被单元测试 <code>src/game/gameLogic.test.ts</code> 强制断言）：
+      </p>
+      <div class="grid-4">
+        <div class="mini-card">
+          <div class="label">有理拍比锁定率</div>
+          <div class="value">beatLockRatio ≥ 95%</div>
+          <p class="desc">检查每个 <code>Δt / B</code> 落在 <code>{1/4..2}</code> 的 5% 容差内的比例，证明节奏与原曲 BPM 严格成比例。</p>
+        </div>
+        <div class="mini-card">
+          <div class="label">非均匀度得分</div>
+          <div class="value">nonUniformity &gt; 0.30</div>
+          <p class="desc">偏离 <code>1:1</code> 单拍（<code>|Δt/B - 1| &gt; 0.08</code>）的间隔占比，证明并非简单的“一个拍子一个块”。</p>
+        </div>
+        <div class="mini-card">
+          <div class="label">拍比种类数</div>
+          <div class="value">uniqueRatios ≥ 3</div>
+          <p class="desc">整首谱面至少融合 3 种以上有理拍比，结合长按与双押形成模块化乐感。</p>
+        </div>
+        <div class="mini-card">
+          <div class="label">密度随能量单调增长</div>
+          <div class="value">drop &gt; calm</div>
+          <p class="desc">高能/快速段落的 <code>tilesPerSecond</code> 与 <code>speedMultiplier</code> 严格高于舒缓段落。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 8. Interactive Simulator -->
+    <section class="section" id="simulator">
+      <div class="section-header">
+        <h2>8. 交互式拍比与人机工程护栏模拟器</h2>
+        <span class="source-ref">实时运行与源码一致的 scaleStepBeats() 逻辑</span>
+      </div>
+      <p>
+        拖动下方 BPM、倍率预设与段落强度，实时查看 1 个 4 拍小节内实际生成的有理拍比序列、毫秒间隔、人机工程 <code>125ms</code> 防过载触发情况以及等效下落速度：
+      </p>
+      <div class="sim-controls">
+        <div class="sim-field">
+          <label for="simBpm">曲目 BPM <span id="simBpmVal">128 BPM</span></label>
+          <input id="simBpm" type="range" min="72" max="176" step="1" value="128" />
+        </div>
+        <div class="sim-field">
+          <label for="simScale">节奏倍率 Preset</label>
+          <select id="simScale">
+            <option value="0.75">0.75× 舒缓比例</option>
+            <option value="1" selected>1.00× 标准比例</option>
+            <option value="1.25">1.25× 进阶密集</option>
+            <option value="1.5">1.50× 极速挑战</option>
+          </select>
+        </div>
+        <div class="sim-field">
+          <label for="simIntensity">当前乐句强度</label>
+          <select id="simIntensity">
+            <option value="calm">calm · 抒情长音 (0.75×)</option>
+            <option value="groove">groove · 律动切分 (1.00×)</option>
+            <option value="chorus" selected>chorus · 副歌倍速 (1.25×)</option>
+            <option value="drop">drop · 高潮疾走 (1.50×)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="grid-4" style="margin-bottom: 14px;">
+        <div class="mini-card">
+          <div class="label">基础拍周期 B</div>
+          <div class="value" id="outBeatMs">468.8 ms</div>
+          <p class="desc" id="outBeatHz">2.13 拍/秒</p>
+        </div>
+        <div class="mini-card">
+          <div class="label">等效模块倍率</div>
+          <div class="value" id="outSpeedMult">1.25×</div>
+          <p class="desc" id="outScrollSec">下落耗时 1.280 s</p>
+        </div>
+        <div class="mini-card">
+          <div class="label">本小节密度</div>
+          <div class="value" id="outTps">-- 块/秒</div>
+          <p class="desc" id="outNonUniform">非 1:1 比例占比 --%</p>
+        </div>
+        <div class="mini-card">
+          <div class="label">125ms 防过载护栏</div>
+          <div class="value" id="outClampCount">0 次触发</div>
+          <p class="desc">黄色边框步表示自动 ×2 保有理拍比</p>
+        </div>
+      </div>
+
+      <div class="sim-timeline" id="simTimeline" aria-label="小节拍比时间轴"></div>
+    </section>
+
+    <footer class="footer">
+      音律黑块 (Rhythm Tiles) · 算法文档由项目源码 <code>src/game/audioAnalyzer.ts</code>、<code>src/game/rhythmGenerator.ts</code> 与 <code>src/game/themes.ts</code> 直接提炼生成，可离线双击或部署后直接查阅。
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      const RATIOS = [
+        { key: '1/4', value: 0.25 },
+        { key: '1/3', value: 1 / 3 },
+        { key: '1/2', value: 0.5 },
+        { key: '2/3', value: 2 / 3 },
+        { key: '1', value: 1.0 },
+        { key: '3/2', value: 1.5 },
+        { key: '2', value: 2.0 },
+      ];
+      const SECTION_MULT = { calm: 0.75, groove: 1.0, chorus: 1.25, drop: 1.5 };
+      const MOTIFS = {
+        calm: [
+          { beats: 1.5, kind: 'hold' },
+          { beats: 0.5, kind: 'tap' },
+          { beats: 2.0, kind: 'hold' },
+        ],
+        groove: [
+          { beats: 2 / 3, kind: 'tap' },
+          { beats: 1 / 3, kind: 'tap' },
+          { beats: 0.5, kind: 'tap' },
+          { beats: 0.5, kind: 'tap' },
+          { beats: 1.5, kind: 'hold' },
+          { beats: 0.5, kind: 'tap' },
+        ],
+        chorus: [
+          { beats: 0.5, kind: 'chord' },
+          { beats: 0.5, kind: 'tap' },
+          { beats: 0.5, kind: 'tap' },
+          { beats: 0.5, kind: 'tap' },
+          { beats: 2 / 3, kind: 'tap' },
+          { beats: 1 / 3, kind: 'tap' },
+          { beats: 1.0, kind: 'hold' },
+        ],
+        drop: [
+          { beats: 0.5, kind: 'chord' },
+          { beats: 0.25, kind: 'tap' },
+          { beats: 0.25, kind: 'tap' },
+          { beats: 0.5, kind: 'tap' },
+          { beats: 0.5, kind: 'tap' },
+          { beats: 1 / 3, kind: 'tap' },
+          { beats: 1 / 3, kind: 'tap' },
+          { beats: 1 / 3, kind: 'tap' },
+          { beats: 1.0, kind: 'chord' },
+        ],
+      };
+
+      const MIN_STEP = 0.125;
+
+      function quantize(beats) {
+        let best = RATIOS[4];
+        let bestErr = Infinity;
+        for (const r of RATIOS) {
+          const err = Math.abs(beats - r.value);
+          if (err < bestErr) {
+            bestErr = err;
+            best = r;
+          }
+        }
+        return best;
+      }
+
+      const bpmEl = document.getElementById('simBpm');
+      const scaleEl = document.getElementById('simScale');
+      const intEl = document.getElementById('simIntensity');
+
+      function render() {
+        const bpm = Number(bpmEl.value);
+        const ratioScale = Number(scaleEl.value);
+        const intensity = intEl.value;
+        const B = 60 / bpm;
+        const scrollSec = Math.max(0.95, Math.min(1.65, (128 / Math.max(75, bpm)) * 1.28));
+
+        document.getElementById('simBpmVal').textContent = bpm + ' BPM';
+        document.getElementById('outBeatMs').textContent = (B * 1000).toFixed(1) + ' ms';
+        document.getElementById('outBeatHz').textContent = (bpm / 60).toFixed(2) + ' 拍/秒';
+        document.getElementById('outSpeedMult').textContent = (SECTION_MULT[intensity] * ratioScale).toFixed(2) + '×';
+        document.getElementById('outScrollSec').textContent = '下落耗时 ' + scrollSec.toFixed(3) + ' s';
+
+        const motif = MOTIFS[intensity];
+        const timeline = document.getElementById('simTimeline');
+        timeline.innerHTML = '';
+
+        let totalSec = 0;
+        let totalTiles = 0;
+        let nonOneCount = 0;
+        let clampCount = 0;
+
+        for (const step of motif) {
+          let scaled = step.beats / ratioScale;
+          let clamped = false;
+          while (scaled * B < MIN_STEP && scaled < 1.0) {
+            scaled *= 2;
+            clamped = true;
+          }
+          if (clamped) clampCount++;
+          const q = quantize(scaled);
+          const durSec = Math.max(0.1, q.value * B);
+          totalSec += durSec;
+
+          const effectiveKind =
+            step.kind === 'hold' && q.value >= 1.0
+              ? 'hold'
+              : step.kind === 'chord' && q.value >= 0.5 && intensity !== 'calm'
+              ? 'chord'
+              : 'tap';
+
+          totalTiles += effectiveKind === 'chord' ? 2 : 1;
+          if (Math.abs(q.value - 1.0) > 0.08) nonOneCount++;
+
+          const div = document.createElement('div');
+          div.className = 'sim-step ' + effectiveKind + (clamped ? ' clamped' : '');
+          div.style.flex = String(Math.max(0.35, q.value));
+          const kindText = effectiveKind === 'hold' ? '长按 Hold' : effectiveKind === 'chord' ? '双押 ×2' : '单点 Tap';
+          div.innerHTML =
+            '<div class="ratio">' + q.key + ' B</div>' +
+            '<div>' + kindText + '</div>' +
+            '<div class="ms">' + Math.round(durSec * 1000) + ' ms' + (clamped ? ' · 护栏' : '') + '</div>';
+          timeline.appendChild(div);
+        }
+
+        const tps = totalTiles / Math.max(0.1, totalSec);
+        const nonUniformPct = Math.round((nonOneCount / motif.length) * 100);
+        document.getElementById('outTps').textContent = tps.toFixed(2) + ' 块/秒';
+        document.getElementById('outNonUniform').textContent = '非 1:1 比例占比 ' + nonUniformPct + '%';
+        document.getElementById('outClampCount').textContent = clampCount + ' 次触发';
+      }
+
+      bpmEl.addEventListener('input', render);
+      scaleEl.addEventListener('change', render);
+      intEl.addEventListener('change', render);
+      render();
+    })();
+  </script>
+</body>
+</html>
