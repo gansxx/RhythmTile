@@ -27,6 +27,8 @@ export function GameHud({
   onRestart,
   onToggleMute,
 }: GameHudProps) {
+  const isEndless = snapshot.mode === 'endless';
+
   return (
     <div
       className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between p-3 sm:p-5"
@@ -36,7 +38,7 @@ export function GameHud({
       <div className="w-full max-w-6xl mx-auto flex items-start justify-between gap-2 sm:gap-4">
         {/* Top-Left Cluster: Vitality Sockets + Active Rhythm Module */}
         <div
-          className="px-2.5 py-2 sm:px-3 rounded-xl border min-w-0 max-w-[126px] sm:max-w-[240px] overflow-hidden"
+          className="px-2.5 py-2 sm:px-3 rounded-xl border min-w-0 max-w-[132px] sm:max-w-[248px] overflow-hidden"
           style={{
             backgroundColor: theme.hudSurface,
             borderColor: theme.hudBorder,
@@ -65,7 +67,7 @@ export function GameHud({
               className="hidden sm:inline ml-1 text-[11px] font-mono-num whitespace-nowrap"
               style={{ color: theme.hudTextMuted }}
             >
-              {stage.bpm} BPM
+              {isEndless ? `无尽 · ${stage.bpm} BPM` : `${stage.bpm} BPM`}
             </span>
           </div>
 
@@ -109,10 +111,16 @@ export function GameHud({
           }}
         >
           <div
+            ref={(el) => {
+              hudBridgeRef.current.kickerTextEl = el;
+            }}
+            data-testid="hud-kicker"
             className="text-[10px] font-mono-num font-medium tracking-wider whitespace-nowrap"
-            style={{ color: theme.hudTextMuted }}
+            style={{ color: isEndless ? theme.accentHex : theme.hudTextMuted }}
           >
-            {stage.bpm} BPM · {stage.ratioScale}x
+            {isEndless
+              ? `无尽第 ${snapshot.endlessLap} 轮 · ${snapshot.speedMultiplier.toFixed(2)}×`
+              : `${stage.bpm} BPM · ${stage.ratioScale}x`}
           </div>
           <div
             className="font-display text-2xl sm:text-4xl font-extrabold leading-tight tabular-nums"

@@ -3,7 +3,6 @@ import { RhythmGameEngine } from '../game/engine';
 import type { VisualTheme } from '../game/themes';
 import type {
   GamePhase,
-  JudgmentGrade,
   RunStatsSnapshot,
   StageConfig,
 } from '../game/types';
@@ -21,13 +20,41 @@ interface Particle {
   color: string;
 }
 
+interface HitRing {
+  active: boolean;
+  x: number;
+  y: number;
+  radius: number;
+  maxRadius: number;
+  life: number;
+  maxLife: number;
+  color: string;
+}
+
 interface FloatingFeedback {
   active: boolean;
   lane: number;
   text: string;
+  subtext: string;
   color: string;
   life: number;
   maxLife: number;
+}
+
+interface TimingSample {
+  deltaMs: number;
+  life: number;
+  maxLife: number;
+  color: string;
+}
+
+interface CenterBanner {
+  active: boolean;
+  text: string;
+  subtext: string;
+  life: number;
+  maxLife: number;
+  color: string;
 }
 
 export interface HudBridgeRef {
@@ -36,6 +63,7 @@ export interface HudBridgeRef {
   comboTextEl: HTMLSpanElement | null;
   comboWrapEl: HTMLDivElement | null;
   moduleTextEl: HTMLSpanElement | null;
+  kickerTextEl: HTMLDivElement | null;
 }
 
 interface GameCanvasProps {
@@ -54,8 +82,20 @@ interface GameCanvasProps {
 
 const LANE_KEYS = ['KeyD', 'KeyF', 'KeyJ', 'KeyK'] as const;
 const LANE_LABELS = ['D', 'F', 'J', 'K'] as const;
-const PARTICLE_POOL_SIZE = 72;
+const PARTICLE_POOL_SIZE = 84;
+const RING_POOL_SIZE = 16;
 const FEEDBACK_POOL_SIZE = 12;
+const MAX_TIMING_SAMPLES = 10;
+
+function triggerHaptic(pattern: number | number[]): void {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(pattern);
+    }
+  } catch {
+    // Ignore haptic unavailability
+  }
+}
 
 export function GameCanvas({
   phase,
@@ -73,7 +113,6 @@ export function GameCanvas({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Store reactive props in refs so the 60fps loop mounts once and never tears down
   const phaseRef = useRef(phase);
   const stageRef = useRef(stage);
   const themeRef = useRef(theme);
@@ -96,15 +135,16 @@ export function GameCanvas({
     onQuickRestart,
   };
 
-  // Track visual simulation state without React re-renders
   const simRef = useRef({
     songTimeSec: 0,
     lastFrameMs: 0,
     hitstopSec: 0,
     trauma: 0,
     beatPulse: 0,
+    judgePulse: 0,
     needsStaticRedraw: true,
     laneFlash: [0, 0, 0, 0],
+    laneBeam: [0, 0, 0, 0],
     laneErrorFlash: [0, 0, 0, 0],
     laneHeld: [false, false, false, false],
     pointerToLane: new Map<number, number>(),
@@ -113,6 +153,7 @@ export function GameCanvas({
     lastSyncedCombo: 0,
     lastSyncedModuleIdx: -1,
     lastSyncedScore: -1,
+    lastSyncedLap: 1,
     endDelaySec: 0,
     pendingEndSnapshot: null as RunStatsSnapshot | null,
     trackRect: { x: 0, y: 0, w: 360, h: 800, judgeY: 620 },
@@ -128,15 +169,38 @@ export function GameCanvas({
       color: '#ffffff',
     })),
     particleCursor: 0,
+    rings: Array.from({ length: RING_POOL_SIZE }, (): HitRing => ({
+      active: false,
+      x: 0,
+      y: 0,
+      radius: 10,
+      maxRadius: 60,
+      life: 0,
+      maxLife: 0.34,
+      color: '#ffffff',
+    })),
+    ringCursor: 0,
     feedbacks: Array.from({ length: FEEDBACK_POOL_SIZE }, (): FloatingFeedback => ({
       active: false,
       lane: 0,
       text: '',
+      subtext: '',
       color: '#ffffff',
       life: 0,
-      maxLife: 0.55,
+      maxLife: 0.58,
     })),
     feedbackCursor: 0,
+    timingSamples: [] as TimingSample[],
+    lastTimingLabel: '',
+    lastTimingLabelLife: 0,
+    centerBanner: {
+      active: false,
+      text: '',
+      subtext: '',
+      life: 0,
+      maxLife: 1.15,
+      color: '#ffffff',
+    } as CenterBanner,
     ambientMotes: Array.from({ length: 24 }, (_, i) => ({
       x: ((i * 73) % 100) / 100,
       y: ((i * 41) % 100) / 100,
@@ -146,19 +210,19 @@ export function GameCanvas({
     })),
   });
 
-  // Trigger a clean static canvas redraw whenever phase or theme changes
   useEffect(() => {
     simRef.current.needsStaticRedraw = true;
   }, [phase, theme.id, stage.id]);
 
-  // Reset per-run visual state whenever a new run starts
   useEffect(() => {
     const sim = simRef.current;
     sim.songTimeSec = 0;
     sim.hitstopSec = 0;
     sim.trauma = 0;
+    sim.judgePulse = 0;
     sim.needsStaticRedraw = true;
     sim.laneFlash = [0, 0, 0, 0];
+    sim.laneBeam = [0, 0, 0, 0];
     sim.laneErrorFlash = [0, 0, 0, 0];
     sim.laneHeld = [false, false, false, false];
     sim.pointerToLane.clear();
@@ -167,9 +231,15 @@ export function GameCanvas({
     sim.lastSyncedCombo = 0;
     sim.lastSyncedModuleIdx = -1;
     sim.lastSyncedScore = -1;
+    sim.lastSyncedLap = 1;
     sim.endDelaySec = 0;
     sim.pendingEndSnapshot = null;
+    sim.timingSamples = [];
+    sim.lastTimingLabel = '';
+    sim.lastTimingLabelLife = 0;
+    sim.centerBanner.active = false;
     for (const p of sim.particles) p.active = false;
+    for (const r of sim.rings) r.active = false;
     for (const f of sim.feedbacks) f.active = false;
   }, [runSessionId]);
 
@@ -198,7 +268,7 @@ export function GameCanvas({
         p.x = x + (Math.random() - 0.5) * 28;
         p.y = y + (Math.random() - 0.5) * 14;
         p.vx = Math.cos(angle) * speed;
-        p.vy = Math.sin(angle) * speed - 60;
+        p.vy = Math.sin(angle) * speed - 65;
         p.maxLife = 0.28 + Math.random() * 0.28;
         p.life = p.maxLife;
         p.size = 2.5 + Math.random() * 3.8;
@@ -206,16 +276,46 @@ export function GameCanvas({
       }
     };
 
-    const spawnFeedback = (lane: number, text: string, color: string) => {
+    const spawnRing = (x: number, y: number, color: string, maxRadius = 64) => {
+      const sim = simRef.current;
+      const r = sim.rings[sim.ringCursor];
+      sim.ringCursor = (sim.ringCursor + 1) % RING_POOL_SIZE;
+      r.active = true;
+      r.x = x;
+      r.y = y;
+      r.radius = 12;
+      r.maxRadius = maxRadius;
+      r.maxLife = 0.34;
+      r.life = r.maxLife;
+      r.color = color;
+    };
+
+    const spawnFeedback = (
+      lane: number,
+      text: string,
+      color: string,
+      subtext = '',
+    ) => {
       const sim = simRef.current;
       const fb = sim.feedbacks[sim.feedbackCursor];
       sim.feedbackCursor = (sim.feedbackCursor + 1) % FEEDBACK_POOL_SIZE;
       fb.active = true;
       fb.lane = lane;
       fb.text = text;
+      fb.subtext = subtext;
       fb.color = color;
-      fb.maxLife = 0.55;
+      fb.maxLife = 0.58;
       fb.life = fb.maxLife;
+    };
+
+    const showCenterBanner = (text: string, subtext: string, color: string) => {
+      const b = simRef.current.centerBanner;
+      b.active = true;
+      b.text = text;
+      b.subtext = subtext;
+      b.color = color;
+      b.maxLife = 1.2;
+      b.life = b.maxLife;
     };
 
     const triggerLaneDown = (lane: number) => {
@@ -234,18 +334,72 @@ export function GameCanvas({
 
       if (outcome.hit) {
         sim.laneFlash[lane] = 1.0;
+        sim.laneBeam[lane] = 1.0;
+        sim.judgePulse = 1.0;
         const grade = outcome.grade as 'PERFECT' | 'GREAT' | 'GOOD';
-        audioPlayer.playTileHitSfx(lane, grade);
+        audioPlayer.playTileHitSfx(lane, grade, outcome.combo);
+        triggerHaptic(grade === 'PERFECT' ? 14 : 9);
 
-        const burstCount = grade === 'PERFECT' ? 14 : 8;
+        const burstCount = grade === 'PERFECT' ? 16 : 9;
         spawnParticles(hitX, hitY, burstCount, [...curTheme.particleColors]);
+        spawnRing(
+          hitX,
+          hitY,
+          grade === 'PERFECT' ? curTheme.accentHex : '#ffffff',
+          grade === 'PERFECT' ? 68 : 48,
+        );
+
+        // Rhythm timing offset feedback (偏早 / 精准 / 偏晚)
+        const deltaMs = outcome.timingDeltaMs ?? 0;
+        let timingSub = '';
+        let timingColor = curTheme.accentHex;
+        if (Math.abs(deltaMs) <= 28) {
+          timingSub = '精准 SYNC';
+          timingColor = curTheme.accentHex;
+        } else if (deltaMs < 0) {
+          timingSub = `偏早 ${deltaMs}ms`;
+          timingColor = '#38bdf8';
+        } else {
+          timingSub = `偏晚 +${deltaMs}ms`;
+          timingColor = '#f59e0b';
+        }
+
+        sim.timingSamples.push({
+          deltaMs: Math.max(-220, Math.min(220, deltaMs)),
+          life: 1.5,
+          maxLife: 1.5,
+          color: timingColor,
+        });
+        if (sim.timingSamples.length > MAX_TIMING_SAMPLES) {
+          sim.timingSamples.shift();
+        }
+        sim.lastTimingLabel = timingSub;
+        sim.lastTimingLabelLife = 1.1;
+
         spawnFeedback(
           lane,
           grade === 'PERFECT' ? 'PERFECT' : grade === 'GREAT' ? 'GREAT' : 'GOOD',
           grade === 'PERFECT' ? curTheme.accentHex : '#ffffff',
+          timingSub,
         );
+
         if (grade === 'PERFECT') {
           sim.trauma = Math.min(0.32, sim.trauma + 0.14);
+        }
+
+        // Celebratory combo milestone feedback
+        if (
+          outcome.combo === 15 ||
+          outcome.combo === 30 ||
+          outcome.combo === 50 ||
+          (outcome.combo > 50 && outcome.combo % 50 === 0)
+        ) {
+          audioPlayer.playMilestoneChime();
+          showCenterBanner(
+            `${outcome.combo} 连击!`,
+            `倍率 ${engine.getComboMultiplier().toFixed(2)}× · 节奏稳定`,
+            curTheme.accentHex,
+          );
         }
       } else {
         // Stepped on a white tile!
@@ -253,15 +407,16 @@ export function GameCanvas({
         sim.trauma = Math.min(0.85, sim.trauma + 0.52);
         sim.hitstopSec = 0.045;
         audioPlayer.playWhiteTileErrorSfx();
+        triggerHaptic([22, 32, 22]);
         spawnParticles(hitX, hitY, 16, ['#ef4444', '#fca5a5', '#ffffff'], 1.15);
+        spawnRing(hitX, hitY, '#ef4444', 56);
         spawnFeedback(lane, '踩白块!', '#ef4444');
       }
 
-      // Immediately reflect discrete state updates (lives / combo / score)
       const snap = engine.getSnapshot(sim.songTimeSec);
       const modIdx = engine.findActiveModuleIndex(sim.songTimeSec);
       const modName =
-        engine.chart.modules[modIdx]?.name ?? `节奏模块 ${modIdx + 1}`;
+        engine.modules[modIdx]?.name ?? `节奏模块 ${modIdx + 1}`;
       syncHudDom(snap, modName);
 
       if (
@@ -307,9 +462,11 @@ export function GameCanvas({
       if (bridge.moduleTextEl) {
         bridge.moduleTextEl.textContent = moduleName;
       }
+      if (bridge.kickerTextEl && snap.mode === 'endless') {
+        bridge.kickerTextEl.textContent = `无尽第 ${snap.endlessLap} 轮 · ${snap.speedMultiplier.toFixed(2)}×`;
+      }
     };
 
-    // ResizeObserver for crisp HiDPI & live responsive Android / Desktop bounds
     let viewW = container.clientWidth || window.innerWidth;
     let viewH = container.clientHeight || window.innerHeight;
 
@@ -323,7 +480,6 @@ export function GameCanvas({
       canvas.style.height = `${viewH}px`;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      // Compute responsive 4-lane Android piano track rect
       const isMobile = viewW < 640;
       const trackW = isMobile
         ? viewW
@@ -344,7 +500,6 @@ export function GameCanvas({
     const ro = new ResizeObserver(updateCanvasSize);
     ro.observe(container);
 
-    // Multi-touch pointer handlers directly on canvas
     const getLaneFromClientX = (clientX: number): number | null => {
       const rect = canvas.getBoundingClientRect();
       const localX = clientX - rect.left;
@@ -377,7 +532,6 @@ export function GameCanvas({
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Ignore keyboard shortcuts while typing inside an input/textarea
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -437,7 +591,6 @@ export function GameCanvas({
     window.addEventListener('blur', handleBlurOrHide);
     document.addEventListener('visibilitychange', handleBlurOrHide);
 
-    // 60fps requestAnimationFrame render & simulation loop
     let rafId = 0;
 
     const renderFrame = (nowMs: number) => {
@@ -453,21 +606,34 @@ export function GameCanvas({
       const engine = engineRef.current;
       const tr = sim.trackRect;
 
-      // Avoid burning CPU/compositor frames when idling on Title / Paused / End screens
       if (curPhase !== 'playing' && !sim.needsStaticRedraw) {
         rafId = window.requestAnimationFrame(renderFrame);
         return;
       }
       sim.needsStaticRedraw = false;
 
-      // Update visual decay timers in real dt (continues even during hitstop)
+      // Decay visual timers
       sim.trauma = Math.max(0, sim.trauma - dt * 1.9);
+      sim.judgePulse = Math.max(0, sim.judgePulse - dt * 5.2);
+      sim.lastTimingLabelLife = Math.max(0, sim.lastTimingLabelLife - dt);
       for (let i = 0; i < 4; i++) {
         sim.laneFlash[i] = Math.max(0, sim.laneFlash[i] - dt * 4.5);
+        sim.laneBeam[i] = Math.max(0, sim.laneBeam[i] - dt * 3.6);
         sim.laneErrorFlash[i] = Math.max(0, sim.laneErrorFlash[i] - dt * 2.8);
       }
+      for (let i = sim.timingSamples.length - 1; i >= 0; i--) {
+        sim.timingSamples[i].life -= dt;
+        if (sim.timingSamples[i].life <= 0) {
+          sim.timingSamples.splice(i, 1);
+        }
+      }
+      if (sim.centerBanner.active) {
+        sim.centerBanner.life -= dt;
+        if (sim.centerBanner.life <= 0) {
+          sim.centerBanner.active = false;
+        }
+      }
 
-      // Advance simulation clock when playing
       if (curPhase === 'playing' && engine) {
         if (sim.pendingEndSnapshot) {
           sim.endDelaySec -= dt;
@@ -480,21 +646,34 @@ export function GameCanvas({
           if (sim.hitstopSec > 0) {
             sim.hitstopSec = Math.max(0, sim.hitstopSec - dt);
           } else {
-            // Sync smoothly with Web Audio clock if active, otherwise monotonic dt
-            const audioT = audioPlayer.getCurrentTimeSec();
-            if (audioT > 0.001 && Math.abs(audioT - sim.songTimeSec) < 0.35) {
-              sim.songTimeSec = Math.max(sim.songTimeSec, audioT);
-            } else {
+            if (engine.mode === 'endless') {
+              // Endless mode runs monotonic simulation clock while music loops seamlessly
               sim.songTimeSec += dt;
+            } else {
+              const audioT = audioPlayer.getCurrentTimeSec();
+              if (audioT > 0.001 && Math.abs(audioT - sim.songTimeSec) < 0.35) {
+                sim.songTimeSec = Math.max(sim.songTimeSec, audioT);
+              } else {
+                sim.songTimeSec += dt;
+              }
             }
 
             const tickRes = engine.tick(sim.songTimeSec, dt);
+
+            if (tickRes.lapAdvancedTo) {
+              audioPlayer.playMilestoneChime();
+              showCenterBanner(
+                `无尽第 ${tickRes.lapAdvancedTo} 轮`,
+                `节奏加速 ${engine.currentSpeedFactor.toFixed(2)}× · 全无伤回血`,
+                curTheme.accentHex,
+              );
+            }
 
             if (tickRes.newlyMissed.length > 0) {
               sim.trauma = Math.min(0.65, sim.trauma + 0.32);
               for (const missedTile of tickRes.newlyMissed) {
                 sim.laneErrorFlash[missedTile.tile.lane] = 0.75;
-                spawnFeedback(missedTile.tile.lane, 'MISS', '#f87171');
+                spawnFeedback(missedTile.tile.lane, 'MISS', '#f87171', '漏击');
               }
             }
 
@@ -502,23 +681,26 @@ export function GameCanvas({
               const laneW = tr.w / 4;
               const hx = tr.x + laneW * (doneHold.tile.lane + 0.5);
               spawnParticles(hx, tr.judgeY, 12, [...curTheme.particleColors]);
-              spawnFeedback(doneHold.tile.lane, 'PERFECT', curTheme.accentHex);
+              spawnRing(hx, tr.judgeY, curTheme.accentHex, 64);
+              spawnFeedback(doneHold.tile.lane, 'PERFECT', curTheme.accentHex, '长按完成');
             }
 
             const snap = engine.getSnapshot(sim.songTimeSec);
             const modIdx = tickRes.activeModuleIndex;
             const modName =
-              engine.chart.modules[modIdx]?.name ?? `节奏模块 ${modIdx + 1}`;
+              engine.modules[modIdx]?.name ?? `节奏模块 ${modIdx + 1}`;
             syncHudDom(snap, modName);
 
             if (
               snap.lives !== sim.lastSyncedLives ||
               modIdx !== sim.lastSyncedModuleIdx ||
-              snap.combo !== sim.lastSyncedCombo
+              snap.combo !== sim.lastSyncedCombo ||
+              snap.endlessLap !== sim.lastSyncedLap
             ) {
               sim.lastSyncedLives = snap.lives;
               sim.lastSyncedModuleIdx = modIdx;
               sim.lastSyncedCombo = snap.combo;
+              sim.lastSyncedLap = snap.endlessLap;
               callbacksRef.current.onDiscreteHudSync(snap, modName);
             }
 
@@ -540,7 +722,7 @@ export function GameCanvas({
       const beatSec = 60 / Math.max(70, curStage.bpm || 120);
       const clockSec = curPhase === 'playing' ? sim.songTimeSec : nowMs / 1000;
       const beatFrac = (clockSec % beatSec) / beatSec;
-      sim.beatPulse = Math.pow(Math.max(0, 1 - beatFrac * 2.6), 2);
+      sim.beatPulse = Math.pow(Math.max(0, 1 - beatFrac * 2.5), 2);
 
       // Camera shake offset from decaying trauma^2
       const shakeMag = sim.trauma * sim.trauma * 10;
@@ -561,9 +743,10 @@ export function GameCanvas({
         sim.ambientMotes,
         nowMs / 1000,
         curPhase === 'playing',
+        sim.beatPulse,
       );
 
-      // 3. Center 4-Lane Piano Track (visible prominently during playing/paused/gameover, subtly previewed on title)
+      // 3. Center 4-Lane Piano Track
       const trackAlpha = curPhase === 'title' ? 0.18 : 1.0;
       ctx.save();
       ctx.globalAlpha = trackAlpha;
@@ -573,6 +756,18 @@ export function GameCanvas({
         const lx = tr.x + i * laneW;
         ctx.fillStyle = i % 2 === 0 ? curTheme.trackBg : curTheme.trackLaneAltBg;
         ctx.fillRect(lx, 0, laneW, viewH);
+
+        // Rising vertical rhythm beam on hit
+        if (sim.laneBeam[i] > 0.01) {
+          const beamH = tr.judgeY * 0.62;
+          const beamGrad = ctx.createLinearGradient(0, tr.judgeY, 0, tr.judgeY - beamH);
+          beamGrad.addColorStop(0, curTheme.judgmentGlowColor);
+          beamGrad.addColorStop(1, 'rgba(255,255,255,0)');
+          ctx.fillStyle = beamGrad;
+          ctx.globalAlpha = trackAlpha * sim.laneBeam[i] * 0.9;
+          ctx.fillRect(lx, tr.judgeY - beamH, laneW, beamH);
+          ctx.globalAlpha = trackAlpha;
+        }
 
         // Active touch/press glow along lane
         if (sim.laneHeld[i] || sim.laneFlash[i] > 0.01) {
@@ -603,9 +798,9 @@ export function GameCanvas({
         ctx.stroke();
       }
 
-      // Track outer borders
+      // Track outer borders pulsing subtly on the musical beat
       ctx.strokeStyle = curTheme.trackBorder;
-      ctx.lineWidth = 2;
+      ctx.lineWidth = 2 + (curPhase === 'playing' ? sim.beatPulse * 2.2 : 0);
       ctx.beginPath();
       ctx.moveTo(tr.x, 0);
       ctx.lineTo(tr.x, viewH);
@@ -613,7 +808,7 @@ export function GameCanvas({
       ctx.lineTo(tr.x + tr.w, viewH);
       ctx.stroke();
 
-      // Bottom Android thumb hit pads
+      // Bottom Android thumb hit pads with tactile press feedback
       for (let i = 0; i < 4; i++) {
         const lx = tr.x + i * laneW;
         ctx.fillStyle = sim.laneHeld[i]
@@ -621,7 +816,17 @@ export function GameCanvas({
           : curTheme.hitPadBg;
         ctx.fillRect(lx + 1, tr.judgeY, laneW - 2, viewH - tr.judgeY);
 
-        // Subtle key cap hint inside lower pad
+        // Beat-synced subtle bottom highlight pulse bar inside each hit pad
+        if (curPhase === 'playing') {
+          const padPulse = Math.max(sim.beatPulse * 0.25, sim.laneFlash[i] * 0.85);
+          if (padPulse > 0.02) {
+            ctx.fillStyle = curTheme.judgmentLineColor;
+            ctx.globalAlpha = trackAlpha * padPulse * 0.55;
+            ctx.fillRect(lx + 4, tr.judgeY + 2, laneW - 8, 4);
+            ctx.globalAlpha = trackAlpha;
+          }
+        }
+
         ctx.fillStyle = curTheme.isLight
           ? 'rgba(15, 23, 42, 0.34)'
           : 'rgba(15, 23, 42, 0.42)';
@@ -635,21 +840,23 @@ export function GameCanvas({
         );
       }
 
-      // Precision Judgment Line
+      // Beat-synced & hit-reactive Precision Judgment Line
+      const judgeGlowH = 12 + sim.beatPulse * 10 + sim.judgePulse * 12;
       ctx.fillStyle = curTheme.judgmentGlowColor;
-      ctx.fillRect(tr.x, tr.judgeY - 6, tr.w, 12);
+      ctx.fillRect(tr.x, tr.judgeY - judgeGlowH * 0.5, tr.w, judgeGlowH);
       ctx.fillStyle = curTheme.judgmentLineColor;
-      ctx.fillRect(tr.x, tr.judgeY - 1.5, tr.w, 3);
+      ctx.fillRect(tr.x, tr.judgeY - 1.5 - sim.judgePulse * 1.2, tr.w, 3 + sim.judgePulse * 2.4);
 
-      // 4. Render Falling Rhythm Tiles
+      // 4. Render Falling Rhythm Tiles (O(visible) starting at scanStartIdx)
       if (engine && curPhase !== 'title') {
-        const scrollSec = engine.chart.scrollSeconds;
+        const scrollSec = engine.getCurrentScrollSeconds();
         const pxPerSec = tr.judgeY / scrollSec;
         const baseTileHeight = Math.max(82, Math.min(124, Math.round(viewH * 0.145)));
+        const startIdx = engine.getScanStartIndex();
 
-        for (const ts of engine.tileStates) {
+        for (let i = startIdx; i < engine.tileStates.length; i++) {
+          const ts = engine.tileStates[i];
           const tile = ts.tile;
-          // Skip tiles far in the future or already finished
           const timeToJudge = tile.timeSec - sim.songTimeSec;
           if (timeToJudge > scrollSec + 0.35) break;
 
@@ -684,9 +891,42 @@ export function GameCanvas({
         }
       }
 
+      // 4.5. Rhythm Timing Accuracy Offset Meter (偏早 ◀ |精准| ▶ 偏晚)
+      if (curPhase === 'playing' && (sim.timingSamples.length > 0 || sim.lastTimingLabelLife > 0)) {
+        drawTimingOffsetMeter(
+          ctx,
+          tr,
+          curTheme,
+          sim.timingSamples,
+          sim.lastTimingLabel,
+          sim.lastTimingLabelLife,
+        );
+      }
+
       ctx.restore(); // end trackAlpha
 
-      // 5. Pooled zero-GC Particles
+      // 5. Expanding Hit Shockwave Rings
+      for (const r of sim.rings) {
+        if (!r.active) continue;
+        r.life -= dt;
+        if (r.life <= 0) {
+          r.active = false;
+          continue;
+        }
+        const t = 1 - r.life / r.maxLife;
+        const eased = 1 - Math.pow(1 - t, 3);
+        const curRadius = r.radius + (r.maxRadius - r.radius) * eased;
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, (1 - t) * 0.85);
+        ctx.strokeStyle = r.color;
+        ctx.lineWidth = Math.max(1.2, 3.5 * (1 - t));
+        ctx.beginPath();
+        ctx.arc(r.x, r.y, curRadius, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 6. Pooled zero-GC Particles
       for (const p of sim.particles) {
         if (!p.active) continue;
         p.life -= dt;
@@ -706,7 +946,7 @@ export function GameCanvas({
       }
       ctx.globalAlpha = 1;
 
-      // 6. Floating Judgment Feedback
+      // 7. Floating Judgment & Rhythm Timing Feedback
       for (const fb of sim.feedbacks) {
         if (!fb.active) continue;
         fb.life -= dt;
@@ -716,17 +956,56 @@ export function GameCanvas({
         }
         const t = 1 - fb.life / fb.maxLife;
         const fx = tr.x + (fb.lane + 0.5) * (tr.w / 4);
-        const fy = tr.judgeY - 38 - t * 44;
+        const fy = tr.judgeY - 46 - t * 44;
         ctx.save();
         ctx.globalAlpha = Math.max(0, 1 - t * t);
         ctx.font = '800 16px "Outfit", "Noto Sans SC", sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.lineWidth = 4;
-        ctx.strokeStyle = 'rgba(10, 15, 28, 0.85)';
+        ctx.strokeStyle = 'rgba(10, 15, 28, 0.88)';
         ctx.strokeText(fb.text, fx, fy);
         ctx.fillStyle = fb.color;
         ctx.fillText(fb.text, fx, fy);
+
+        if (fb.subtext) {
+          ctx.font = '600 11px "JetBrains Mono", "Noto Sans SC", sans-serif';
+          ctx.lineWidth = 3;
+          ctx.strokeText(fb.subtext, fx, fy + 16);
+          ctx.fillStyle = '#e2e8f0';
+          ctx.fillText(fb.subtext, fx, fy + 16);
+        }
+        ctx.restore();
+      }
+
+      // 8. Center Milestone / Endless Lap-Up Banner
+      if (sim.centerBanner.active && curPhase === 'playing') {
+        const b = sim.centerBanner;
+        const progress = 1 - b.life / b.maxLife;
+        const alpha =
+          progress < 0.15
+            ? progress / 0.15
+            : progress > 0.72
+              ? Math.max(0, (1 - progress) / 0.28)
+              : 1;
+        const cx = tr.x + tr.w * 0.5;
+        const cy = tr.judgeY * 0.42 - progress * 14;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = '800 24px "Outfit", "Noto Sans SC", sans-serif';
+        ctx.lineWidth = 5;
+        ctx.strokeStyle = 'rgba(10, 15, 28, 0.9)';
+        ctx.strokeText(b.text, cx, cy);
+        ctx.fillStyle = b.color;
+        ctx.fillText(b.text, cx, cy);
+
+        ctx.font = '600 12px "Noto Sans SC", sans-serif';
+        ctx.lineWidth = 3.5;
+        ctx.strokeText(b.subtext, cx, cy + 24);
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText(b.subtext, cx, cy + 24);
         ctx.restore();
       }
 
@@ -762,7 +1041,7 @@ export function GameCanvas({
         src={theme.backdropUrl}
         alt={`${theme.name} 背景`}
         referrerPolicy="no-referrer"
-        className="absolute inset-0 w-full h-full object-cover scale-[1.07] pointer-events-none select-none transition-opacity duration-300"
+        className="absolute inset-0 w-full h-full object-cover scale-[1.10] pointer-events-none select-none transition-opacity duration-300"
       />
       <div
         className="absolute inset-0 pointer-events-none"
@@ -777,6 +1056,65 @@ export function GameCanvas({
       />
     </div>
   );
+}
+
+function drawTimingOffsetMeter(
+  ctx: CanvasRenderingContext2D,
+  tr: { x: number; y: number; w: number; h: number; judgeY: number },
+  theme: VisualTheme,
+  samples: TimingSample[],
+  lastLabel: string,
+  lastLabelLife: number,
+) {
+  const barW = Math.min(184, tr.w * 0.54);
+  const cx = tr.x + tr.w * 0.5;
+  const barX = cx - barW * 0.5;
+  const barY = tr.judgeY + 14;
+
+  ctx.save();
+  // Compact dark translucent track for crisp contrast on all themes
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+  ctx.beginPath();
+  ctx.roundRect(barX - 6, barY - 5, barW + 12, 10, 5);
+  ctx.fill();
+
+  // Center PERFECT zone band (±75ms out of ±220ms)
+  const perfectW = barW * (75 / 220);
+  ctx.fillStyle = theme.judgmentGlowColor;
+  ctx.fillRect(cx - perfectW * 0.5, barY - 3, perfectW, 6);
+
+  // Center 0ms tick
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(cx - 1, barY - 5, 2, 10);
+
+  // Individual hit timing marks
+  for (const s of samples) {
+    const norm = Math.max(-1, Math.min(1, s.deltaMs / 220));
+    const sx = cx + norm * (barW * 0.5);
+    const alpha = Math.max(0.15, s.life / s.maxLife);
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = s.color;
+    ctx.fillRect(sx - 1.5, barY - 4, 3, 8);
+  }
+
+  ctx.globalAlpha = 1;
+  ctx.font = '600 9.5px "JetBrains Mono", "Noto Sans SC", sans-serif';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.6)';
+  ctx.textAlign = 'right';
+  ctx.fillText('早', barX - 10, barY);
+  ctx.textAlign = 'left';
+  ctx.fillText('晚', barX + barW + 10, barY);
+
+  if (lastLabel && lastLabelLife > 0) {
+    ctx.globalAlpha = Math.min(1, lastLabelLife * 1.4);
+    ctx.textAlign = 'center';
+    ctx.font = '700 10px "JetBrains Mono", "Noto Sans SC", sans-serif';
+    ctx.fillStyle = theme.isLight ? '#0f172a' : '#1e293b';
+    ctx.fillText(lastLabel, cx, barY + 13);
+  }
+
+  ctx.restore();
 }
 
 function drawRhythmTile(
@@ -795,12 +1133,10 @@ function drawRhythmTile(
   const radius = 10;
   ctx.save();
 
-  // Tile drop shadow
   ctx.shadowColor = 'rgba(0, 0, 0, 0.32)';
   ctx.shadowBlur = 10;
   ctx.shadowOffsetY = 4;
 
-  // Rounded rect path
   ctx.beginPath();
   ctx.roundRect(x, y, w, h, radius);
 
@@ -816,7 +1152,6 @@ function drawRhythmTile(
 
   ctx.shadowColor = 'transparent';
 
-  // Crisp top specular highlight edge
   ctx.strokeStyle =
     kind === 'chord'
       ? theme.tileChordAccent
@@ -826,7 +1161,6 @@ function drawRhythmTile(
   ctx.lineWidth = kind === 'chord' ? 2.2 : 1.4;
   ctx.stroke();
 
-  // Hold tile luminous inner progress ribbon
   if (kind === 'hold') {
     const ribbonW = Math.max(8, w * 0.2);
     const rx = x + (w - ribbonW) * 0.5;
@@ -844,23 +1178,19 @@ function drawRhythmTile(
     ctx.roundRect(rx, y + padY + (barH - fillH), ribbonW, fillH, ribbonW * 0.5);
     ctx.fill();
 
-    // Small bottom anchor circle
     ctx.fillStyle = '#ffffff';
     ctx.beginPath();
     ctx.arc(x + w * 0.5, y + h - 18, 5, 0, Math.PI * 2);
     ctx.fill();
   } else if (kind === 'chord') {
-    // Double-tap chord twin chevron bar
     ctx.fillStyle = theme.tileChordAccent;
     ctx.fillRect(x + 12, y + h - 16, w - 24, 3.5);
     ctx.fillRect(x + 18, y + h - 24, w - 36, 2.5);
   } else {
-    // Standard black tile crisp inner bottom bar
     ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
     ctx.fillRect(x + 14, y + h - 14, w - 28, 2.5);
   }
 
-  // Subtle proportional beat ratio glyph near top of tile (e.g., 1/2, 2/3, 3/2)
   if (!missed && h >= 72) {
     ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
     ctx.font = '600 10px "JetBrains Mono", monospace';
@@ -881,23 +1211,21 @@ function drawAmbientAndSpectrum(
   motes: Array<{ x: number; y: number; r: number; speed: number; phase: number }>,
   timeSec: number,
   isPlaying: boolean,
+  beatPulse: number,
 ) {
-  // Subtle floating ambient motes in flanking wings
   ctx.save();
   for (const m of motes) {
     const mx = ((m.x + Math.sin(timeSec * 0.35 + m.phase) * 0.03 + 1) % 1) * viewW;
     const my = ((m.y - timeSec * m.speed + 10) % 1) * viewH;
-    // Keep track interior uncluttered during play
     if (isPlaying && mx > tr.x - 10 && mx < tr.x + tr.w + 10) continue;
     ctx.fillStyle = theme.particleColors[0];
-    ctx.globalAlpha = 0.22 + 0.16 * Math.sin(timeSec * 1.8 + m.phase);
+    ctx.globalAlpha = 0.22 + 0.16 * Math.sin(timeSec * 1.8 + m.phase) + (isPlaying ? beatPulse * 0.18 : 0);
     ctx.beginPath();
-    ctx.arc(mx, my, m.r, 0, Math.PI * 2);
+    ctx.arc(mx, my, m.r * (1 + (isPlaying ? beatPulse * 0.25 : 0)), 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.restore();
 
-  // Desktop flanking symmetrical audio spectrum visualizer (when wings >= 120px wide)
   const wingW = tr.x;
   if (wingW >= 110) {
     const freq = audioPlayer.getFrequencyData();
@@ -912,18 +1240,16 @@ function drawAmbientAndSpectrum(
     for (let i = 0; i < bars; i++) {
       const bin = freq[Math.min(freq.length - 1, i + 2)] ?? 0;
       const idleWave = isPlaying
-        ? 0.08
+        ? 0.09 + beatPulse * 0.22
         : 0.1 + 0.08 * Math.sin(timeSec * 2 + i * 0.45);
       const ratio = Math.max(idleWave, bin / 255);
       const len = Math.max(6, ratio * maxBarLen);
       const y = startY + i * barGap;
 
-      // Left wing bars growing outward from track edge
       ctx.beginPath();
       ctx.roundRect(tr.x - 16 - len, y, len, 3.5, 2);
       ctx.fill();
 
-      // Right wing bars growing outward from track edge
       ctx.beginPath();
       ctx.roundRect(tr.x + tr.w + 16, y, len, 3.5, 2);
       ctx.fill();

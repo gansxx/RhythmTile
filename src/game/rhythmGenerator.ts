@@ -422,6 +422,228 @@ export function generateProportionalChart(
   };
 }
 
+export interface EndlessLapOptions {
+  lapNumber: number; // 1, 2, 3...
+  startTimeSec: number;
+  baseRatioScale: RatioScalePreset;
+  initialTileIdOffset: number;
+  initialModuleIndexOffset: number;
+  initialLastLane: number;
+}
+
+export interface EndlessLapChunk {
+  tiles: RhythmTile[];
+  modules: RhythmModule[];
+  endTimeSec: number;
+  lastLane: number;
+  nextTileIdOffset: number;
+  speedFactor: number;
+}
+
+const INTENSITY_ORDER: Array<EnergySection['intensity']> = [
+  'calm',
+  'groove',
+  'chorus',
+  'drop',
+];
+
+function escalateIntensity(
+  base: EnergySection['intensity'],
+  lapNumber: number,
+): EnergySection['intensity'] {
+  if (lapNumber <= 1) return base;
+  const idx = INTENSITY_ORDER.indexOf(base);
+  const bump = lapNumber >= 4 ? 2 : 1;
+  return INTENSITY_ORDER[Math.min(INTENSITY_ORDER.length - 1, idx + bump)];
+}
+
+/**
+ * Generates one seamless, beat-grid-aligned lap of proportional rhythm modules
+ * for Endless Mode. Each subsequent lap gently escalates rhythm density and
+ * intensity while preserving the rational beat grid and 125ms ergonomic guard.
+ */
+export function generateEndlessLapChunk(
+  analysis: AudioAnalysisResult,
+  options: EndlessLapOptions,
+): EndlessLapChunk {
+  const {
+    lapNumber,
+    startTimeSec,
+    baseRatioScale,
+    initialTileIdOffset,
+    initialModuleIndexOffset,
+    initialLastLane,
+  } = options;
+
+  const B = analysis.beatDurationSec;
+  const speedFactor = Number(
+    Math.min(1.75, 1 + (lapNumber - 1) * 0.09).toFixed(2),
+  );
+  // Escalate rational scale gradually per lap while capping at 1.5x preset ceiling
+  const effectiveScale = Math.min(
+    1.5,
+    baseRatioScale + (lapNumber - 1) * 0.1,
+  ) as RatioScalePreset;
+
+  const seed = Math.round(
+    analysis.detectedBpm * 97 +
+      lapNumber * 1301 +
+      analysis.onsets.length * 19,
+  );
+  const rng = createSeededRandom(seed);
+
+  const rawSections: EnergySection[] =
+    analysis.sections.length >= 2
+      ? analysis.sections
+      : [
+          {
+            index: 0,
+            startSec: 0,
+            endSec: analysis.durationSec * 0.35,
+            meanEnergy: 0.45,
+            onsetDensity: analysis.features.onsetDensity,
+            intensity: 'groove',
+          },
+          {
+            index: 1,
+            startSec: analysis.durationSec * 0.35,
+            endSec: analysis.durationSec * 0.72,
+            meanEnergy: 0.7,
+            onsetDensity: analysis.features.onsetDensity * 1.25,
+            intensity: 'chorus',
+          },
+          {
+            index: 2,
+            startSec: analysis.durationSec * 0.72,
+            endSec: analysis.durationSec,
+            meanEnergy: 0.88,
+            onsetDensity: analysis.features.onsetDensity * 1.45,
+            intensity: 'drop',
+          },
+        ];
+
+  const tiles: RhythmTile[] = [];
+  const modules: RhythmModule[] = [];
+  let currentSec = startTimeSec;
+  let lastLane = initialLastLane;
+  let tileCounter = initialTileIdOffset;
+
+  for (let sIdx = 0; sIdx < rawSections.length; sIdx++) {
+    const section = rawSections[sIdx];
+    const intensity = escalateIntensity(section.intensity, lapNumber);
+    const spec = MODULE_SPECS[intensity];
+    const sectionLen = Math.max(B * 4, section.endSec - section.startSec);
+    const moduleStartSec = currentSec;
+    const moduleEndSec = currentSec + sectionLen;
+    const loopCutoff = moduleEndSec - Math.max(0.15, B * 0.25);
+
+    const moduleTileStartCount = tiles.length;
+    const moduleRatioCounts = new Map<BeatRatioKey, number>();
+    const currentModuleIdx = initialModuleIndexOffset + modules.length;
+    let barCounter = 0;
+
+    while (currentSec < loopCutoff) {
+      const motifIdx = (barCounter + lapNumber) % spec.barMotifs.length;
+      const motif = spec.barMotifs[motifIdx];
+
+      for (let stepIdx = 0; stepIdx < motif.length; stepIdx++) {
+        if (currentSec >= loopCutoff) break;
+        const rawStep = motif[stepIdx];
+        const scaled = scaleStepBeats(rawStep.beats, effectiveScale, B);
+        const stepDurSec = Math.max(0.1, scaled.beats * B);
+
+        const lane = pickNextErgonomicLane(lastLane, scaled.beats, rng);
+        lastLane = lane;
+
+        const isHold =
+          Boolean(rawStep.hold) &&
+          scaled.beats >= 1.0 &&
+          currentSec + stepDurSec * 0.72 < moduleEndSec;
+        const isChord =
+          !isHold &&
+          Boolean(rawStep.chord) &&
+          intensity !== 'calm' &&
+          scaled.beats >= 0.5;
+
+        const kind: TileKind = isHold ? 'hold' : isChord ? 'chord' : 'tap';
+        const durationSec = isHold ? Number((stepDurSec * 0.72).toFixed(4)) : 0;
+        const tileId = `t_e${lapNumber}_${tileCounter++}`;
+        const chordGroupId = isChord ? `ch_e${lapNumber}_${tileCounter}` : undefined;
+
+        tiles.push({
+          id: tileId,
+          lane,
+          timeSec: Number(currentSec.toFixed(4)),
+          durationSec,
+          kind,
+          ratioKey: scaled.ratioKey,
+          ratioToBeat: Number(scaled.beats.toFixed(4)),
+          moduleIndex: currentModuleIdx,
+          chordGroupId,
+        });
+
+        moduleRatioCounts.set(
+          scaled.ratioKey,
+          (moduleRatioCounts.get(scaled.ratioKey) ?? 0) + 1,
+        );
+
+        if (isChord) {
+          const partnerLane = pickChordPartnerLane(lane, rng);
+          tiles.push({
+            id: `t_e${lapNumber}_${tileCounter++}`,
+            lane: partnerLane,
+            timeSec: Number(currentSec.toFixed(4)),
+            durationSec: 0,
+            kind: 'chord',
+            ratioKey: scaled.ratioKey,
+            ratioToBeat: Number(scaled.beats.toFixed(4)),
+            moduleIndex: currentModuleIdx,
+            chordGroupId,
+          });
+        }
+
+        currentSec += stepDurSec;
+      }
+
+      barCounter++;
+    }
+
+    const moduleTileCount = tiles.length - moduleTileStartCount;
+    if (moduleTileCount > 0) {
+      const sortedRatios = Array.from(moduleRatioCounts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .map(([k]) => k);
+      const spanSec = Math.max(0.5, currentSec - moduleStartSec);
+
+      modules.push({
+        index: currentModuleIdx,
+        name: `无尽第 ${lapNumber} 轮 · ${spec.title}`,
+        intensity,
+        startSec: Number(moduleStartSec.toFixed(2)),
+        endSec: Number(currentSec.toFixed(2)),
+        dominantRatios: sortedRatios.slice(0, 3),
+        ratioSignatureLabel: spec.ratioSignatureLabel,
+        tileCount: moduleTileCount,
+        meanEnergy: section.meanEnergy,
+        speedMultiplier: Number(
+          (SECTION_SPEED_MULTIPLIER[intensity] * effectiveScale).toFixed(2),
+        ),
+        onsetFrequencyHz: Number((section.onsetDensity / Math.max(0.2, B)).toFixed(2)),
+        tilesPerSecond: Number((moduleTileCount / spanSec).toFixed(2)),
+      });
+    }
+  }
+
+  return {
+    tiles,
+    modules,
+    endTimeSec: currentSec,
+    lastLane,
+    nextTileIdOffset: tileCounter,
+    speedFactor,
+  };
+}
+
 function pickNextErgonomicLane(
   prevLane: number,
   stepBeats: number,

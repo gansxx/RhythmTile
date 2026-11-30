@@ -2,7 +2,13 @@ export type ThemeId =
   | 'ink-nocturne'
   | 'amber-dusk'
   | 'obsidian-pulse'
-  | 'cerulean-glass';
+  | 'cerulean-glass'
+  | 'sakura-mist'
+  | 'bamboo-rain'
+  | 'crimson-opera'
+  | 'aurora-fjord';
+
+export type PlayMode = 'stage' | 'endless';
 
 export type GamePhase = 'title' | 'playing' | 'paused' | 'victory' | 'gameover';
 
@@ -123,6 +129,7 @@ export interface StageConfig {
   lyrics?: string;
   chart?: GeneratedRhythmChart;
   analysis?: AudioAnalysisResult;
+  persistedOffline?: boolean;
 }
 
 export type JudgmentGrade = 'PERFECT' | 'GREAT' | 'GOOD' | 'MISS' | 'WHITE_TILE';
@@ -138,6 +145,7 @@ export interface TileRuntimeState {
 }
 
 export interface RunStatsSnapshot {
+  mode: PlayMode;
   score: number;
   bestScore: number;
   combo: number;
@@ -154,5 +162,34 @@ export interface RunStatsSnapshot {
   accuracy: number; // 0..100 integer
   stars: number; // 0..3
   progressRatio: number; // 0..1
+  endlessLap: number;
+  speedMultiplier: number;
+  survivalSec: number;
   outcome: 'victory' | 'gameover' | 'playing';
+}
+
+export interface ScoreRecord {
+  id: string;
+  stageId: string;
+  stageTitle: string;
+  source: 'builtin' | 'upload' | 'lyria';
+  mode: PlayMode;
+  score: number;
+  maxCombo: number;
+  accuracy: number;
+  stars: number;
+  perfectCount: number;
+  greatCount: number;
+  goodCount: number;
+  missCount: number;
+  whiteTileCount: number;
+  resolvedTiles: number;
+  bpm: number;
+  ratioScale: RatioScalePreset;
+  themeId: ThemeId;
+  outcome: 'victory' | 'gameover';
+  endlessLap: number;
+  survivalSec: number;
+  isNewBest: boolean;
+  playedAt: number;
 }

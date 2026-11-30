@@ -26,6 +26,8 @@ interface AnalyzedCustomTrack {
   title: string;
   source: 'upload' | 'lyria';
   audioBuffer: AudioBuffer;
+  audioBytes: ArrayBuffer;
+  mimeType: string;
   analysis: AudioAnalysisResult;
   chart: GeneratedRhythmChart;
   themeId: ThemeId;
@@ -39,7 +41,12 @@ interface MusicStudioModalProps {
   activeTheme: VisualTheme;
   defaultRatioScale: RatioScalePreset;
   onClose: () => void;
-  onAdoptAndPlay: (stage: StageConfig, audioBuffer: AudioBuffer) => void;
+  onAdoptAndPlay: (
+    stage: StageConfig,
+    audioBuffer: AudioBuffer,
+    audioBytes: ArrayBuffer,
+    mimeType: string,
+  ) => void;
 }
 
 const LYRIA_PROMPT_PRESETS = [
@@ -116,6 +123,8 @@ export function MusicStudioModal({
     title: string,
     source: 'upload' | 'lyria',
     audioBuffer: AudioBuffer,
+    audioBytes: ArrayBuffer,
+    mimeType: string,
     monoPcm: Float32Array,
     sampleRate: number,
     scale: RatioScalePreset,
@@ -127,6 +136,8 @@ export function MusicStudioModal({
       title,
       source,
       audioBuffer,
+      audioBytes,
+      mimeType,
       analysis,
       chart,
       themeId: analysis.suggestedThemeId,
@@ -143,6 +154,8 @@ export function MusicStudioModal({
 
     try {
       const ab = await file.arrayBuffer();
+      // Keep an untouched copy before decodeAudioData potentially detaches the ArrayBuffer
+      const persistedBytes = ab.slice(0);
       const { audioBuffer, monoPcm, sampleRate } =
         await audioPlayer.decodeArrayBuffer(ab);
       const cleanName = file.name.replace(/\.[^/.]+$/, '') || '自定义上传音乐';
@@ -150,6 +163,8 @@ export function MusicStudioModal({
         cleanName,
         'upload',
         audioBuffer,
+        persistedBytes,
+        file.type || 'audio/mpeg',
         monoPcm,
         sampleRate,
         ratioScale,
@@ -212,13 +227,15 @@ export function MusicStudioModal({
         throw new Error(data.error || `Lyria 请求失败 (${resp.status})`);
       }
 
-      const { audioBuffer, monoPcm, sampleRate } =
+      const { audioBuffer, monoPcm, sampleRate, rawBytes, mimeType } =
         await audioPlayer.decodeDataUrl(data.audioDataUrl);
       const shortTitle = `Lyria · ${trimmed.slice(0, 14)}${trimmed.length > 14 ? '…' : ''}`;
       const result = buildAnalyzedTrack(
         shortTitle,
         'lyria',
         audioBuffer,
+        rawBytes,
+        mimeType,
         monoPcm,
         sampleRate,
         ratioScale,
@@ -262,9 +279,15 @@ export function MusicStudioModal({
       lyrics: analyzedTrack.lyrics,
       chart: analyzedTrack.chart,
       analysis: analyzedTrack.analysis,
+      persistedOffline: true,
     };
 
-    onAdoptAndPlay(stage, analyzedTrack.audioBuffer);
+    onAdoptAndPlay(
+      stage,
+      analyzedTrack.audioBuffer,
+      analyzedTrack.audioBytes,
+      analyzedTrack.mimeType,
+    );
   };
 
   return (
@@ -738,12 +761,12 @@ export function MusicStudioModal({
                 </div>
               </div>
 
-              {/* Theme Override Selector */}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs" style={{ color: textMuted }}>
-                  背景风格：
-                </span>
-                <div className="flex flex-wrap gap-1.5">
+              {/* Theme Override Selector (8 themes) */}
+              <div className="space-y-1.5">
+                <div className="text-xs font-medium" style={{ color: textMuted }}>
+                  背景风格（8 套主题可选）：
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                   {THEME_LIST.map((t) => (
                     <button
                       key={t.id}
@@ -751,7 +774,7 @@ export function MusicStudioModal({
                       onClick={() =>
                         setAnalyzedTrack({ ...analyzedTrack, themeId: t.id })
                       }
-                      className="px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer"
+                      className="min-h-[36px] px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer truncate"
                       style={{
                         backgroundColor:
                           analyzedTrack.themeId === t.id ? t.accentHex : surfaceBg,

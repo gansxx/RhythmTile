@@ -1,5 +1,9 @@
 import { getBlueprintById, synthesizeTrackPcm } from '../game/synthLibrary';
 
+export interface StartTrackOptions {
+  loop?: boolean;
+}
+
 export class RhythmAudioPlayer {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
@@ -9,6 +13,7 @@ export class RhythmAudioPlayer {
 
   private activeSource: AudioBufferSourceNode | null = null;
   private activeBuffer: AudioBuffer | null = null;
+  private activeLoop = false;
   private frequencyBins: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(64));
 
   private startedAtCtxTime = 0;
@@ -112,23 +117,42 @@ export class RhythmAudioPlayer {
     audioBuffer: AudioBuffer;
     monoPcm: Float32Array;
     sampleRate: number;
+    rawBytes: ArrayBuffer;
+    mimeType: string;
   }> {
     const res = await fetch(dataUrl);
     const ab = await res.arrayBuffer();
-    return this.decodeArrayBuffer(ab);
+    const mimeMatch = /^data:([^;]+);/i.exec(dataUrl);
+    const mimeType = mimeMatch?.[1] ?? 'audio/mpeg';
+    const decoded = await this.decodeArrayBuffer(ab);
+    return {
+      ...decoded,
+      rawBytes: ab,
+      mimeType,
+    };
   }
 
-  public startTrack(buffer: AudioBuffer, fromOffsetSec = 0): void {
+  public startTrack(
+    buffer: AudioBuffer,
+    fromOffsetSec = 0,
+    options: StartTrackOptions = {},
+  ): void {
     const ctx = this.ensureContext();
     this.stopSourceOnly();
 
     this.activeBuffer = buffer;
+    this.activeLoop = Boolean(options.loop);
+    const dur = Math.max(0.1, buffer.duration);
+    const normalizedOffset = this.activeLoop
+      ? ((fromOffsetSec % dur) + dur) % dur
+      : Math.max(0, fromOffsetSec);
     this.offsetSec = Math.max(0, fromOffsetSec);
 
     const src = ctx.createBufferSource();
     src.buffer = buffer;
+    src.loop = this.activeLoop;
     src.connect(this.musicGain!);
-    src.start(0, this.offsetSec);
+    src.start(0, normalizedOffset);
 
     this.activeSource = src;
     this.startedAtCtxTime = ctx.currentTime;
@@ -146,13 +170,14 @@ export class RhythmAudioPlayer {
 
   public resumeTrack(): void {
     if (this.isPlaying || !this.activeBuffer) return;
-    this.startTrack(this.activeBuffer, this.offsetSec);
+    this.startTrack(this.activeBuffer, this.offsetSec, { loop: this.activeLoop });
   }
 
   public stopTrack(): void {
     this.stopSourceOnly();
     this.isPlaying = false;
     this.offsetSec = 0;
+    this.activeLoop = false;
   }
 
   private stopSourceOnly(): void {
@@ -187,13 +212,17 @@ export class RhythmAudioPlayer {
   /**
    * Plays a crisp harmonized piano/chime hit feedback scaled by lane and grade.
    */
-  public playTileHitSfx(lane: number, grade: 'PERFECT' | 'GREAT' | 'GOOD'): void {
+  public playTileHitSfx(
+    lane: number,
+    grade: 'PERFECT' | 'GREAT' | 'GOOD',
+    combo = 1,
+  ): void {
     if (this.muted) return;
     const ctx = this.ensureContext();
     if (!this.sfxGain) return;
 
     const lanePitches = [523.25, 587.33, 659.25, 783.99]; // C5, D5, E5, G5
-    const jitter = 1 + (Math.random() - 0.5) * 0.04;
+    const jitter = 1 + (Math.random() - 0.5) * 0.03;
     const freq = (lanePitches[lane % 4] ?? 523.25) * jitter;
 
     const now = ctx.currentTime;
@@ -212,6 +241,43 @@ export class RhythmAudioPlayer {
     gain.connect(this.sfxGain);
     osc.start(now);
     osc.stop(now + 0.18);
+
+    // Subtle octave shimmer on PERFECT hits at 10+ combo for tactile rhythm feedback
+    if (grade === 'PERFECT' && combo >= 10) {
+      const overtone = ctx.createOscillator();
+      const overGain = ctx.createGain();
+      overtone.type = 'sine';
+      overtone.frequency.setValueAtTime(freq * 2, now);
+      overGain.gain.setValueAtTime(0.001, now);
+      overGain.gain.linearRampToValueAtTime(0.09, now + 0.006);
+      overGain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+      overtone.connect(overGain);
+      overGain.connect(this.sfxGain);
+      overtone.start(now);
+      overtone.stop(now + 0.13);
+    }
+  }
+
+  public playMilestoneChime(): void {
+    if (this.muted) return;
+    const ctx = this.ensureContext();
+    if (!this.sfxGain) return;
+
+    const now = ctx.currentTime;
+    [659.25, 880.0, 1046.5].forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      const t = now + idx * 0.055;
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.linearRampToValueAtTime(0.18, t + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
+      osc.connect(gain);
+      gain.connect(this.sfxGain!);
+      osc.start(t);
+      osc.stop(t + 0.26);
+    });
   }
 
   public playWhiteTileErrorSfx(): void {

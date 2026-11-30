@@ -1,6 +1,11 @@
+import { generateEndlessLapChunk } from './rhythmGenerator';
 import type {
+  AudioAnalysisResult,
   GeneratedRhythmChart,
   JudgmentGrade,
+  PlayMode,
+  RatioScalePreset,
+  RhythmModule,
   RunStatsSnapshot,
   TileRuntimeState,
 } from './types';
@@ -23,6 +28,7 @@ export interface TapOutcome {
   combo: number;
   livesRemaining: number;
   triggeredGameOver: boolean;
+  timingDeltaMs?: number; // negative = early (偏早), positive = late (偏晚)
 }
 
 export interface EngineTickResult {
@@ -31,12 +37,21 @@ export interface EngineTickResult {
   scoreDelta: number;
   activeModuleIndex: number;
   outcome: 'playing' | 'victory' | 'gameover';
+  lapAdvancedTo?: number;
+}
+
+export interface RhythmEngineOptions {
+  mode?: PlayMode;
+  analysis?: AudioAnalysisResult;
+  ratioScale?: RatioScalePreset;
 }
 
 export class RhythmGameEngine {
   public readonly chart: GeneratedRhythmChart;
   public readonly starThresholds: [number, number, number];
   public readonly tileStates: TileRuntimeState[];
+  public readonly modules: RhythmModule[];
+  public readonly mode: PlayMode;
 
   public score = 0;
   public bestScore = 0;
@@ -51,18 +66,38 @@ export class RhythmGameEngine {
   public missCount = 0;
   public whiteTileCount = 0;
 
+  public endlessLap = 1;
+  public currentSpeedFactor = 1.0;
+  public survivalSec = 0;
+
   public outcome: 'playing' | 'victory' | 'gameover' = 'playing';
 
   private heldLaneTile: Array<TileRuntimeState | null> = [null, null, null, null];
+  private scanStartIdx = 0;
+
+  // Endless mode dynamic lap generation state
+  private readonly analysis?: AudioAnalysisResult;
+  private readonly baseRatioScale: RatioScalePreset;
+  private endlessGeneratedLaps = 1;
+  private endlessGeneratedUntilSec = 0;
+  private endlessLapEndTimes: number[] = [];
+  private endlessLastLane = 0;
+  private endlessTileCounter = 0;
+  private lastLapDamaged = false;
 
   constructor(
     chart: GeneratedRhythmChart,
     starThresholds: [number, number, number],
     previousBest = 0,
+    options: RhythmEngineOptions = {},
   ) {
     this.chart = chart;
     this.starThresholds = starThresholds;
     this.bestScore = previousBest;
+    this.mode = options.mode ?? 'stage';
+    this.analysis = options.analysis;
+    this.baseRatioScale = options.ratioScale ?? chart.metrics.ratioScale ?? 1.0;
+    this.modules = chart.modules.map((m) => ({ ...m }));
     this.tileStates = chart.tiles.map((tile) => ({
       tile,
       hit: false,
@@ -71,6 +106,33 @@ export class RhythmGameEngine {
       holdProgress: 0,
       missed: false,
     }));
+
+    const lastTile = chart.tiles[chart.tiles.length - 1];
+    this.endlessGeneratedUntilSec = lastTile
+      ? lastTile.timeSec + Math.max(chart.beatDurationSec, lastTile.durationSec)
+      : chart.durationSec;
+    this.endlessLapEndTimes = [this.endlessGeneratedUntilSec];
+    this.endlessLastLane = lastTile ? lastTile.lane : 0;
+    this.endlessTileCounter = chart.tiles.length;
+
+    if (this.mode === 'endless' && this.modules.length > 0) {
+      this.modules[0] = {
+        ...this.modules[0],
+        name: `无尽第 1 轮 · ${this.modules[0].name.replace(/^模块 \d+ · /, '')}`,
+      };
+    }
+  }
+
+  public getCurrentScrollSeconds(): number {
+    if (this.mode !== 'endless') return this.chart.scrollSeconds;
+    // Gradually tighten tile fall duration as endless laps climb (bounded for readability)
+    return Number(
+      Math.max(0.68, this.chart.scrollSeconds / this.currentSpeedFactor).toFixed(3),
+    );
+  }
+
+  public getScanStartIndex(): number {
+    return this.scanStartIdx;
   }
 
   public getComboMultiplier(): number {
@@ -104,7 +166,8 @@ export class RhythmGameEngine {
     let bestCandidate: TileRuntimeState | null = null;
     let bestAbsDelta = Infinity;
 
-    for (const ts of this.tileStates) {
+    for (let i = this.scanStartIdx; i < this.tileStates.length; i++) {
+      const ts = this.tileStates[i];
       if (ts.hit || ts.missed || ts.tile.lane !== lane) continue;
       const delta = ts.tile.timeSec - songTimeSec;
 
@@ -124,6 +187,7 @@ export class RhythmGameEngine {
       // Stepped on a white tile!
       this.combo = 0;
       this.whiteTileCount++;
+      this.lastLapDamaged = true;
       this.lives = Math.max(0, this.lives - 1);
       const triggeredGameOver = this.lives <= 0;
       if (triggeredGameOver) {
@@ -161,7 +225,10 @@ export class RhythmGameEngine {
     this.combo++;
     if (this.combo > this.maxCombo) this.maxCombo = this.combo;
 
-    const scoreDelta = Math.round(basePoints * this.getComboMultiplier());
+    const endlessBonusMult = this.mode === 'endless' ? this.currentSpeedFactor : 1.0;
+    const scoreDelta = Math.round(
+      basePoints * this.getComboMultiplier() * endlessBonusMult,
+    );
     this.score += scoreDelta;
     if (this.score > this.bestScore) this.bestScore = this.score;
 
@@ -173,6 +240,10 @@ export class RhythmGameEngine {
       this.heldLaneTile[lane] = bestCandidate;
     }
 
+    const timingDeltaMs = Math.round(
+      (songTimeSec - bestCandidate.tile.timeSec) * 1000,
+    );
+
     return {
       hit: true,
       grade,
@@ -182,6 +253,7 @@ export class RhythmGameEngine {
       combo: this.combo,
       livesRemaining: this.lives,
       triggeredGameOver: false,
+      timingDeltaMs,
     };
   }
 
@@ -194,16 +266,92 @@ export class RhythmGameEngine {
     }
   }
 
+  private ensureEndlessBuffer(songTimeSec: number): void {
+    if (this.mode !== 'endless') return;
+    const lookaheadSec = this.getCurrentScrollSeconds() + 6.5;
+
+    while (this.endlessGeneratedUntilSec < songTimeSec + lookaheadSec) {
+      const nextLap = this.endlessGeneratedLaps + 1;
+      const fallbackAnalysis: AudioAnalysisResult = this.analysis ?? {
+        durationSec: this.chart.durationSec,
+        detectedBpm: this.chart.bpm,
+        beatDurationSec: this.chart.beatDurationSec,
+        firstBeatOffsetSec: 0,
+        onsets: [],
+        sections: [
+          {
+            index: 0,
+            startSec: 0,
+            endSec: Math.max(8, this.chart.durationSec * 0.5),
+            meanEnergy: 0.65,
+            onsetDensity: 1.5,
+            intensity: 'chorus',
+          },
+          {
+            index: 1,
+            startSec: Math.max(8, this.chart.durationSec * 0.5),
+            endSec: Math.max(16, this.chart.durationSec),
+            meanEnergy: 0.85,
+            onsetDensity: 2.0,
+            intensity: 'drop',
+          },
+        ],
+        features: {
+          bpm: this.chart.bpm,
+          beatDurationSec: this.chart.beatDurationSec,
+          durationSec: this.chart.durationSec,
+          brightness: 0.45,
+          bassRatio: 0.45,
+          dynamicRange: 0.5,
+          averageEnergy: 0.6,
+          onsetDensity: 1.5,
+        },
+        suggestedThemeId: this.chart.suggestedThemeId,
+      };
+
+      const chunk = generateEndlessLapChunk(fallbackAnalysis, {
+        lapNumber: nextLap,
+        startTimeSec: this.endlessGeneratedUntilSec + this.chart.beatDurationSec,
+        baseRatioScale: this.baseRatioScale,
+        initialTileIdOffset: this.endlessTileCounter,
+        initialModuleIndexOffset: this.modules.length,
+        initialLastLane: this.endlessLastLane,
+      });
+
+      for (const tile of chunk.tiles) {
+        this.tileStates.push({
+          tile,
+          hit: false,
+          holding: false,
+          holdCompleted: false,
+          holdProgress: 0,
+          missed: false,
+        });
+      }
+      for (const mod of chunk.modules) {
+        this.modules.push(mod);
+      }
+
+      this.endlessGeneratedLaps = nextLap;
+      this.endlessGeneratedUntilSec = chunk.endTimeSec;
+      this.endlessLapEndTimes.push(chunk.endTimeSec);
+      this.endlessLastLane = chunk.lastLane;
+      this.endlessTileCounter = chunk.nextTileIdOffset;
+    }
+  }
+
   /**
    * Advances simulation state to `songTimeSec`:
+   * - In Endless Mode, streams new escalating laps & tracks lap transitions
    * - Updates active hold tiles and awards completion bonus
    * - Detects missed black tiles that passed the bottom edge
-   * - Evaluates Victory / Game Over transitions
+   * - Evaluates Victory (Stage mode) / Game Over transitions
    */
   public tick(songTimeSec: number, dtSec: number): EngineTickResult {
     const newlyMissed: TileRuntimeState[] = [];
     const completedHolds: TileRuntimeState[] = [];
     let scoreDelta = 0;
+    let lapAdvancedTo: number | undefined;
 
     if (this.outcome !== 'playing') {
       return {
@@ -215,6 +363,31 @@ export class RhythmGameEngine {
       };
     }
 
+    this.survivalSec = Math.max(this.survivalSec, songTimeSec);
+
+    if (this.mode === 'endless') {
+      this.ensureEndlessBuffer(songTimeSec);
+
+      // Detect lap progression for live speed boost & flawless-lap heart recovery
+      let computedLap = 1;
+      for (let i = 0; i < this.endlessLapEndTimes.length; i++) {
+        if (songTimeSec > this.endlessLapEndTimes[i]) {
+          computedLap = i + 2;
+        }
+      }
+      if (computedLap > this.endlessLap) {
+        this.endlessLap = computedLap;
+        this.currentSpeedFactor = Number(
+          Math.min(1.75, 1 + (this.endlessLap - 1) * 0.09).toFixed(2),
+        );
+        if (!this.lastLapDamaged && this.lives < this.maxLives) {
+          this.lives++;
+        }
+        this.lastLapDamaged = false;
+        lapAdvancedTo = this.endlessLap;
+      }
+    }
+
     // 1. Update active hold tiles
     for (let lane = 0; lane < 4; lane++) {
       const active = this.heldLaneTile[lane];
@@ -224,7 +397,6 @@ export class RhythmGameEngine {
       const elapsed = Math.max(0, songTimeSec - active.tile.timeSec);
       active.holdProgress = Math.min(1, elapsed / dur);
 
-      // Continuous hold score accrual
       const holdTickPts = Math.round(140 * dtSec * this.getComboMultiplier());
       if (holdTickPts > 0) {
         this.score += holdTickPts;
@@ -245,14 +417,18 @@ export class RhythmGameEngine {
 
     if (this.score > this.bestScore) this.bestScore = this.score;
 
-    // 2. Check for missed black tiles
-    for (const ts of this.tileStates) {
+    // 2. Check for missed black tiles (from scanStartIdx forward)
+    for (let i = this.scanStartIdx; i < this.tileStates.length; i++) {
+      const ts = this.tileStates[i];
       if (ts.hit || ts.missed) continue;
+      if (ts.tile.timeSec - songTimeSec > 0.5) break;
+
       if (songTimeSec > ts.tile.timeSec + JUDGMENT_WINDOWS_SEC.MISS_AFTER) {
         ts.missed = true;
         ts.grade = 'MISS';
         this.missCount++;
         this.combo = 0;
+        this.lastLapDamaged = true;
         this.lives = Math.max(0, this.lives - 1);
         newlyMissed.push(ts);
 
@@ -263,8 +439,22 @@ export class RhythmGameEngine {
       }
     }
 
-    // 3. Check victory condition: all tiles resolved & past final tile tail
-    if (this.outcome === 'playing') {
+    // Advance scanStartIdx past fully resolved/expired tiles for O(visible) performance
+    while (this.scanStartIdx < this.tileStates.length) {
+      const ts = this.tileStates[this.scanStartIdx];
+      const expired =
+        ts.tile.timeSec + ts.tile.durationSec < songTimeSec - 0.6;
+      const done =
+        ts.missed || (ts.hit && (!ts.holding || ts.holdCompleted));
+      if (done && expired) {
+        this.scanStartIdx++;
+      } else {
+        break;
+      }
+    }
+
+    // 3. Check victory condition (Stage Mode ONLY — Endless Mode continues indefinitely)
+    if (this.mode === 'stage' && this.outcome === 'playing') {
       const lastTile = this.chart.tiles[this.chart.tiles.length - 1];
       const endTargetSec = lastTile
         ? lastTile.timeSec + lastTile.durationSec + 0.65
@@ -274,7 +464,10 @@ export class RhythmGameEngine {
         (ts) => ts.missed || (ts.hit && (!ts.holding || ts.holdCompleted)),
       );
 
-      if ((allResolved && songTimeSec >= endTargetSec - 0.3) || songTimeSec >= this.chart.durationSec + 0.3) {
+      if (
+        (allResolved && songTimeSec >= endTargetSec - 0.3) ||
+        songTimeSec >= this.chart.durationSec + 0.3
+      ) {
         this.outcome = 'victory';
       }
     }
@@ -285,31 +478,26 @@ export class RhythmGameEngine {
       scoreDelta,
       activeModuleIndex: this.findActiveModuleIndex(songTimeSec),
       outcome: this.outcome,
+      lapAdvancedTo,
     };
   }
 
   public findActiveModuleIndex(songTimeSec: number): number {
-    for (let i = 0; i < this.chart.modules.length; i++) {
-      const m = this.chart.modules[i];
+    for (let i = 0; i < this.modules.length; i++) {
+      const m = this.modules[i];
       if (songTimeSec >= m.startSec - 0.25 && songTimeSec <= m.endSec + 0.25) {
         return i;
       }
     }
-    if (this.chart.modules.length === 0) return 0;
-    return songTimeSec < this.chart.modules[0].startSec
-      ? 0
-      : this.chart.modules.length - 1;
+    if (this.modules.length === 0) return 0;
+    return songTimeSec < this.modules[0].startSec ? 0 : this.modules.length - 1;
   }
 
   public getSnapshot(songTimeSec: number): RunStatsSnapshot {
     const totalTiles = this.tileStates.length;
-    const resolvedTiles = this.tileStates.filter((t) => t.hit || t.missed).length;
-    const attempted =
-      this.perfectCount +
-      this.greatCount +
-      this.goodCount +
-      this.missCount +
-      this.whiteTileCount;
+    const resolvedTiles =
+      this.perfectCount + this.greatCount + this.goodCount + this.missCount;
+    const attempted = resolvedTiles + this.whiteTileCount;
 
     const weightedHits =
       this.perfectCount * 1.0 + this.greatCount * 0.8 + this.goodCount * 0.55;
@@ -321,12 +509,24 @@ export class RhythmGameEngine {
     else if (this.score >= this.starThresholds[1]) stars = 2;
     else if (this.score >= this.starThresholds[0]) stars = 1;
 
-    const progressRatio = Math.max(
-      0,
-      Math.min(1, songTimeSec / Math.max(1, this.chart.durationSec)),
-    );
+    let progressRatio: number;
+    if (this.mode === 'endless') {
+      const prevEnd =
+        this.endlessLap > 1 ? this.endlessLapEndTimes[this.endlessLap - 2] ?? 0 : 0;
+      const curEnd =
+        this.endlessLapEndTimes[this.endlessLap - 1] ??
+        prevEnd + Math.max(10, this.chart.durationSec);
+      const lapSpan = Math.max(1, curEnd - prevEnd);
+      progressRatio = Math.max(0, Math.min(1, (songTimeSec - prevEnd) / lapSpan));
+    } else {
+      progressRatio = Math.max(
+        0,
+        Math.min(1, songTimeSec / Math.max(1, this.chart.durationSec)),
+      );
+    }
 
     return {
+      mode: this.mode,
       score: Math.round(this.score),
       bestScore: Math.round(Math.max(this.bestScore, this.score)),
       combo: this.combo,
@@ -343,6 +543,9 @@ export class RhythmGameEngine {
       accuracy,
       stars,
       progressRatio,
+      endlessLap: this.endlessLap,
+      speedMultiplier: this.currentSpeedFactor,
+      survivalSec: Number(Math.max(this.survivalSec, songTimeSec).toFixed(1)),
       outcome: this.outcome,
     };
   }

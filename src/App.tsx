@@ -8,6 +8,7 @@ import { GameCanvas } from './components/GameCanvas';
 import type { HudBridgeRef } from './components/GameCanvas';
 import { GameHud } from './components/GameHud';
 import { MusicStudioModal } from './components/MusicStudioModal';
+import { ScoreHistoryModal } from './components/ScoreHistoryModal';
 import { StatusModal } from './components/StatusModal';
 import { TitleOverlay } from './components/TitleOverlay';
 import { MAX_LIVES, RhythmGameEngine } from './game/engine';
@@ -16,38 +17,33 @@ import { pickDefaultThreeStages } from './game/synthLibrary';
 import { VISUAL_THEMES } from './game/themes';
 import type {
   GamePhase,
+  PlayMode,
   RatioScalePreset,
   RunStatsSnapshot,
+  ScoreRecord,
   StageConfig,
   ThemeId,
 } from './game/types';
 import { audioPlayer } from './utils/audioPlayer';
+import {
+  appendScoreRecord,
+  clearScoreRecords,
+  deletePersistedCustomTrack,
+  loadBestScores,
+  loadPersistedCustomTracks,
+  loadScoreRecords,
+  saveBestScore,
+  savePersistedCustomTrack,
+  updatePersistedCustomTrackMeta,
+} from './utils/storage';
 
-const BEST_SCORES_KEY = 'rhythm_tiles_best_scores_v1';
-
-function loadBestScores(): Record<string, number> {
-  try {
-    const raw = window.localStorage.getItem(BEST_SCORES_KEY);
-    if (!raw) return {};
-    return JSON.parse(raw) as Record<string, number>;
-  } catch {
-    return {};
-  }
-}
-
-function saveBestScore(stageId: string, score: number): Record<string, number> {
-  const prev = loadBestScores();
-  const next = { ...prev, [stageId]: Math.max(prev[stageId] ?? 0, score) };
-  try {
-    window.localStorage.setItem(BEST_SCORES_KEY, JSON.stringify(next));
-  } catch {
-    // Ignore storage quota errors
-  }
-  return next;
-}
-
-function createInitialSnapshot(bestScore = 0, totalTiles = 0): RunStatsSnapshot {
+function createInitialSnapshot(
+  bestScore = 0,
+  totalTiles = 0,
+  mode: PlayMode = 'stage',
+): RunStatsSnapshot {
   return {
+    mode,
     score: 0,
     bestScore,
     combo: 0,
@@ -64,6 +60,9 @@ function createInitialSnapshot(bestScore = 0, totalTiles = 0): RunStatsSnapshot 
     accuracy: 100,
     stars: 0,
     progressRatio: 0,
+    endlessLap: 1,
+    speedMultiplier: 1.0,
+    survivalSec: 0,
     outcome: 'playing',
   };
 }
@@ -71,6 +70,7 @@ function createInitialSnapshot(bestScore = 0, totalTiles = 0): RunStatsSnapshot 
 export default function App() {
   const [lineupSeed, setLineupSeed] = useState<number>(20261129);
   const [ratioScale, setRatioScale] = useState<RatioScalePreset>(1.0);
+  const [playMode, setPlayMode] = useState<PlayMode>('stage');
   const [stages, setStages] = useState<StageConfig[]>(() =>
     pickDefaultThreeStages(20261129, 1.0),
   );
@@ -79,18 +79,26 @@ export default function App() {
   );
   const [phase, setPhase] = useState<GamePhase>('title');
   const [muted, setMuted] = useState<boolean>(false);
-  const [bestScores, setBestScores] = useState<Record<string, number>>(() =>
-    loadBestScores(),
+  const [stageBestScores, setStageBestScores] = useState<Record<string, number>>(
+    () => loadBestScores('stage'),
   );
+  const [endlessBestScores, setEndlessBestScores] = useState<
+    Record<string, number>
+  >(() => loadBestScores('endless'));
+  const [scoreRecords, setScoreRecords] = useState<ScoreRecord[]>(() =>
+    loadScoreRecords(),
+  );
+  const [lastRunWasNewBest, setLastRunWasNewBest] = useState<boolean>(false);
   const [runSessionId, setRunSessionId] = useState<number>(0);
 
-  // Music Studio modal state
+  // Modal states
   const [studioOpen, setStudioOpen] = useState<boolean>(false);
   const [studioTab, setStudioTab] = useState<'upload' | 'lyria'>('upload');
+  const [historyOpen, setHistoryOpen] = useState<boolean>(false);
 
   // Discrete HUD snapshot (updated only on lives / combo / module / run-end transitions)
   const [hudSnapshot, setHudSnapshot] = useState<RunStatsSnapshot>(() =>
-    createInitialSnapshot(0, stages[0]?.chart?.tiles.length ?? 0),
+    createInitialSnapshot(0, stages[0]?.chart?.tiles.length ?? 0, 'stage'),
   );
   const [activeModuleName, setActiveModuleName] = useState<string>(
     stages[0]?.chart?.modules[0]?.name ?? '模块 1 · 节奏准备',
@@ -99,20 +107,61 @@ export default function App() {
   // Refs shared with 60fps Canvas loop
   const engineRef = useRef<RhythmGameEngine | null>(null);
   const customAudioBuffersRef = useRef<Map<string, AudioBuffer>>(new Map());
+  const customAudioBytesRef = useRef<Map<string, ArrayBuffer>>(new Map());
+  const activeLaunchTokenRef = useRef<number>(0);
   const hudBridgeRef = useRef<HudBridgeRef>({
     progressBarEl: null,
     scoreTextEl: null,
     comboTextEl: null,
     comboWrapEl: null,
     moduleTextEl: null,
+    kickerTextEl: null,
   });
+
+  // Restore offline-persisted imported/Lyria tracks from IndexedDB on startup
+  useEffect(() => {
+    let cancelled = false;
+    void loadPersistedCustomTracks().then((persisted) => {
+      if (cancelled || persisted.length === 0) return;
+      for (const item of persisted) {
+        if (item.audioBytes && item.audioBytes.byteLength > 0) {
+          customAudioBytesRef.current.set(item.id, item.audioBytes);
+        }
+      }
+      setStages((prev) => {
+        const existingIds = new Set(prev.map((s) => s.id));
+        const restoredStages: StageConfig[] = [];
+        let nextNum = prev.length + 1;
+        for (const item of persisted) {
+          if (existingIds.has(item.id)) continue;
+          const safeThemeId: ThemeId = VISUAL_THEMES[item.stage.themeId]
+            ? item.stage.themeId
+            : 'ink-nocturne';
+          restoredStages.push({
+            ...item.stage,
+            themeId: safeThemeId,
+            stageNumber: nextNum++,
+            persistedOffline: true,
+          });
+        }
+        return restoredStages.length > 0 ? [...prev, ...restoredStages] : prev;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const selectedStage = useMemo(
     () => stages.find((s) => s.id === selectedStageId) ?? stages[0],
     [stages, selectedStageId],
   );
 
-  const activeTheme = VISUAL_THEMES[selectedStage.themeId];
+  const activeTheme =
+    VISUAL_THEMES[selectedStage.themeId] ?? VISUAL_THEMES['ink-nocturne'];
+
+  const activeBestScores =
+    playMode === 'endless' ? endlessBestScores : stageBestScores;
 
   // Sync document.body.dataset.state cleanly per game state machine contract
   useEffect(() => {
@@ -122,7 +171,11 @@ export default function App() {
 
   // Launch a given stage immediately
   const launchStage = useCallback(
-    (targetStage: StageConfig, predecodedBuffer?: AudioBuffer) => {
+    (
+      targetStage: StageConfig,
+      predecodedBuffer?: AudioBuffer,
+      modeOverride?: PlayMode,
+    ) => {
       if (!targetStage.chart) return;
 
       // Blur any focused DOM control so Enter/Space never double-triggers buttons
@@ -130,15 +183,25 @@ export default function App() {
         document.activeElement.blur();
       }
 
-      const prevBest = bestScores[targetStage.id] ?? 0;
+      const mode = modeOverride ?? playMode;
+      const bestMap = mode === 'endless' ? endlessBestScores : stageBestScores;
+      const prevBest = bestMap[targetStage.id] ?? 0;
+
       const engine = new RhythmGameEngine(
         targetStage.chart,
         targetStage.starThresholds,
         prevBest,
+        {
+          mode,
+          analysis: targetStage.analysis,
+          ratioScale: targetStage.ratioScale,
+        },
       );
       engineRef.current = engine;
 
+      const launchToken = ++activeLaunchTokenRef.current;
       const initSnap = engine.getSnapshot(0);
+      setLastRunWasNewBest(false);
       setHudSnapshot(initSnap);
       setActiveModuleName(
         targetStage.chart.modules[0]?.name ?? '模块 1 · 节奏启程',
@@ -148,25 +211,42 @@ export default function App() {
       // Immediately sync body dataset state at t = 0ms
       document.body.dataset.state = 'playing';
       setStudioOpen(false);
+      setHistoryOpen(false);
       setPhase('playing');
 
-      // Start synchronized Web Audio playback
+      // Start synchronized Web Audio playback (with lazy decode for IndexedDB-restored tracks)
+      const loopAudio = mode === 'endless';
       try {
-        const buffer =
+        const readyBuffer =
           predecodedBuffer ??
           customAudioBuffersRef.current.get(targetStage.id) ??
           (targetStage.synthTrackId
             ? audioPlayer.getOrBuildBuiltinBuffer(targetStage.synthTrackId)
             : null);
 
-        if (buffer) {
-          audioPlayer.startTrack(buffer, 0);
+        if (readyBuffer) {
+          audioPlayer.startTrack(readyBuffer, 0, { loop: loopAudio });
+        } else {
+          const rawBytes = customAudioBytesRef.current.get(targetStage.id);
+          if (rawBytes && rawBytes.byteLength > 0) {
+            void audioPlayer
+              .decodeArrayBuffer(rawBytes.slice(0))
+              .then(({ audioBuffer }) => {
+                customAudioBuffersRef.current.set(targetStage.id, audioBuffer);
+                if (activeLaunchTokenRef.current === launchToken) {
+                  audioPlayer.startTrack(audioBuffer, 0, { loop: loopAudio });
+                }
+              })
+              .catch(() => {
+                // Canvas still runs smoothly if decoding is blocked
+              });
+          }
         }
       } catch {
         // Canvas simulation still runs smoothly even if browser audio context awaits gesture
       }
     },
-    [bestScores],
+    [playMode, endlessBestScores, stageBestScores],
   );
 
   // Support ?autostart=1 query param to skip title screen cleanly
@@ -176,13 +256,18 @@ export default function App() {
     const params = new URLSearchParams(window.location.search);
     if (params.get('autostart') === '1' && selectedStage) {
       autostartDoneRef.current = true;
-      launchStage(selectedStage);
+      const requestedMode: PlayMode =
+        params.get('mode') === 'endless' ? 'endless' : 'stage';
+      if (requestedMode === 'endless') {
+        setPlayMode('endless');
+      }
+      launchStage(selectedStage, undefined, requestedMode);
     }
   }, [launchStage, selectedStage]);
 
   // Bind Enter / Space on Title screen to start gameplay
   useEffect(() => {
-    if (phase !== 'title' || studioOpen) return;
+    if (phase !== 'title' || studioOpen || historyOpen) return;
     const onTitleKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
@@ -193,14 +278,16 @@ export default function App() {
     };
     window.addEventListener('keydown', onTitleKey);
     return () => window.removeEventListener('keydown', onTitleKey);
-  }, [phase, studioOpen, launchStage, selectedStage]);
+  }, [phase, studioOpen, historyOpen, launchStage, selectedStage]);
 
   const handleShuffleStages = useCallback(() => {
     const nextSeed = lineupSeed + 7919;
     setLineupSeed(nextSeed);
     const nextBuiltin = pickDefaultThreeStages(nextSeed, ratioScale);
     setStages((prev) => {
-      const customOnes = prev.filter((s) => s.source !== 'builtin');
+      const customOnes = prev
+        .filter((s) => s.source !== 'builtin')
+        .map((s, idx) => ({ ...s, stageNumber: nextBuiltin.length + idx + 1 }));
       return [...nextBuiltin, ...customOnes];
     });
     setSelectedStageId(nextBuiltin[0].id);
@@ -216,7 +303,7 @@ export default function App() {
           seed: st.stageNumber * 101 + Math.round(st.bpm * 17),
         });
         const maxPossibleScore = Math.max(2400, nextChart.tiles.length * 360);
-        return {
+        const updated: StageConfig = {
           ...st,
           ratioScale: nextScale,
           targetScore: Math.round(maxPossibleScore * 0.62),
@@ -227,6 +314,10 @@ export default function App() {
           ],
           chart: nextChart,
         };
+        if (updated.source !== 'builtin') {
+          void updatePersistedCustomTrackMeta(updated);
+        }
+        return updated;
       }),
     );
   }, []);
@@ -234,12 +325,38 @@ export default function App() {
   const handleChangeThemeOverride = useCallback(
     (themeId: ThemeId) => {
       setStages((prev) =>
-        prev.map((st) =>
-          st.id === selectedStage.id ? { ...st, themeId } : st,
-        ),
+        prev.map((st) => {
+          if (st.id !== selectedStage.id) return st;
+          const updated = { ...st, themeId };
+          if (updated.source !== 'builtin') {
+            void updatePersistedCustomTrackMeta(updated);
+          }
+          return updated;
+        }),
       );
     },
     [selectedStage.id],
+  );
+
+  const handleDeleteCustomStage = useCallback(
+    (stageId: string) => {
+      customAudioBuffersRef.current.delete(stageId);
+      customAudioBytesRef.current.delete(stageId);
+      void deletePersistedCustomTrack(stageId);
+
+      setStages((prev) => {
+        const filtered = prev.filter((s) => s.id !== stageId);
+        const renumbered = filtered.map((s, idx) => ({
+          ...s,
+          stageNumber: idx + 1,
+        }));
+        if (selectedStageId === stageId && renumbered.length > 0) {
+          setSelectedStageId(renumbered[0].id);
+        }
+        return renumbered;
+      });
+    },
+    [selectedStageId],
   );
 
   const handleDiscreteHudSync = useCallback(
@@ -253,12 +370,57 @@ export default function App() {
   const handleRunEnded = useCallback(
     (finalSnap: RunStatsSnapshot) => {
       setHudSnapshot(finalSnap);
-      const updated = saveBestScore(selectedStage.id, finalSnap.score);
-      setBestScores(updated);
+      const { map, isNewBest } = saveBestScore(
+        selectedStage.id,
+        finalSnap.score,
+        finalSnap.mode,
+      );
+      if (finalSnap.mode === 'endless') {
+        setEndlessBestScores(map);
+      } else {
+        setStageBestScores(map);
+      }
+      setLastRunWasNewBest(isNewBest);
+
+      const record: ScoreRecord = {
+        id: `rec-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        stageId: selectedStage.id,
+        stageTitle: selectedStage.title,
+        source: selectedStage.source,
+        mode: finalSnap.mode,
+        score: finalSnap.score,
+        maxCombo: finalSnap.maxCombo,
+        accuracy: finalSnap.accuracy,
+        stars: finalSnap.stars,
+        perfectCount: finalSnap.perfectCount,
+        greatCount: finalSnap.greatCount,
+        goodCount: finalSnap.goodCount,
+        missCount: finalSnap.missCount,
+        whiteTileCount: finalSnap.whiteTileCount,
+        resolvedTiles: finalSnap.resolvedTiles,
+        bpm: selectedStage.bpm,
+        ratioScale: selectedStage.ratioScale,
+        themeId: selectedStage.themeId,
+        outcome: finalSnap.outcome === 'victory' ? 'victory' : 'gameover',
+        endlessLap: finalSnap.endlessLap,
+        survivalSec: finalSnap.survivalSec,
+        isNewBest,
+        playedAt: Date.now(),
+      };
+      const nextRecords = appendScoreRecord(record);
+      setScoreRecords(nextRecords);
+
       setPhase(finalSnap.outcome === 'victory' ? 'victory' : 'gameover');
     },
-    [selectedStage.id],
+    [selectedStage],
   );
+
+  const handleClearScoreRecords = useCallback(() => {
+    clearScoreRecords();
+    setScoreRecords([]);
+    setStageBestScores({});
+    setEndlessBestScores({});
+  }, []);
 
   const handleTogglePause = useCallback(() => {
     setPhase((prev) => {
@@ -266,7 +428,8 @@ export default function App() {
         audioPlayer.pauseTrack();
         const engine = engineRef.current;
         if (engine) {
-          setHudSnapshot(engine.getSnapshot(audioPlayer.getCurrentTimeSec()));
+          const t = engine.mode === 'endless' ? engine.survivalSec : audioPlayer.getCurrentTimeSec();
+          setHudSnapshot(engine.getSnapshot(t));
         }
         return 'paused';
       }
@@ -292,6 +455,7 @@ export default function App() {
   }, [launchStage, selectedStage]);
 
   const handleReturnTitle = useCallback(() => {
+    activeLaunchTokenRef.current += 1;
     audioPlayer.stopTrack();
     engineRef.current = null;
     setPhase('title');
@@ -309,17 +473,33 @@ export default function App() {
   }, [hasNextStage, stages, currentStageIndex, launchStage]);
 
   const handleAdoptCustomTrack = useCallback(
-    (customStage: StageConfig, audioBuffer: AudioBuffer) => {
+    (
+      customStage: StageConfig,
+      audioBuffer: AudioBuffer,
+      audioBytes: ArrayBuffer,
+      mimeType: string,
+    ) => {
+      const safeBytes = audioBytes.slice(0);
       customAudioBuffersRef.current.set(customStage.id, audioBuffer);
-      setStages((prev) => {
-        const nextNum = prev.length + 1;
-        const numbered: StageConfig = { ...customStage, stageNumber: nextNum };
-        return [...prev, numbered];
-      });
-      setSelectedStageId(customStage.id);
-      launchStage(customStage, audioBuffer);
+      customAudioBytesRef.current.set(customStage.id, safeBytes);
+
+      const nextNumber = stages.length + 1;
+      const persistedStage: StageConfig = {
+        ...customStage,
+        stageNumber: nextNumber,
+        persistedOffline: true,
+      };
+
+      void savePersistedCustomTrack(persistedStage, safeBytes, mimeType);
+
+      setStages((prev) => [
+        ...prev,
+        { ...persistedStage, stageNumber: prev.length + 1 },
+      ]);
+      setSelectedStageId(persistedStage.id);
+      launchStage(persistedStage, audioBuffer);
     },
-    [launchStage],
+    [launchStage, stages.length],
   );
 
   return (
@@ -346,16 +526,21 @@ export default function App() {
           selectedStageId={selectedStage.id}
           activeTheme={activeTheme}
           ratioScale={ratioScale}
-          bestScores={bestScores}
+          playMode={playMode}
+          bestScores={activeBestScores}
+          recordCount={scoreRecords.length}
           onSelectStage={setSelectedStageId}
+          onDeleteCustomStage={handleDeleteCustomStage}
           onShuffleStages={handleShuffleStages}
           onChangeRatioScale={handleChangeRatioScale}
+          onChangePlayMode={setPlayMode}
           onChangeThemeOverride={handleChangeThemeOverride}
           onStartGame={() => launchStage(selectedStage)}
           onOpenMusicStudio={(tab = 'upload') => {
             setStudioTab(tab);
             setStudioOpen(true);
           }}
+          onOpenScoreHistory={() => setHistoryOpen(true)}
         />
       )}
 
@@ -381,10 +566,12 @@ export default function App() {
         theme={activeTheme}
         snapshot={hudSnapshot}
         hasNextStage={hasNextStage}
+        isNewBest={lastRunWasNewBest}
         onResume={handleTogglePause}
         onRestart={handleQuickRestart}
         onNextStage={handleNextStage}
         onReturnTitle={handleReturnTitle}
+        onOpenScoreHistory={() => setHistoryOpen(true)}
       />
 
       {/* Music Studio: Local Upload Analysis + Google Lyria API Composer */}
@@ -395,6 +582,15 @@ export default function App() {
         defaultRatioScale={ratioScale}
         onClose={() => setStudioOpen(false)}
         onAdoptAndPlay={handleAdoptCustomTrack}
+      />
+
+      {/* Score Records & History Modal */}
+      <ScoreHistoryModal
+        open={historyOpen}
+        records={scoreRecords}
+        activeTheme={activeTheme}
+        onClose={() => setHistoryOpen(false)}
+        onClearRecords={handleClearScoreRecords}
       />
     </div>
   );

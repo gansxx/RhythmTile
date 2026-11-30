@@ -32,7 +32,15 @@ export interface VisualTheme {
   hudTextPrimary: string;
   hudTextMuted: string;
   whiteTileErrorFill: string;
-  ambientStyle: 'mist' | 'lantern' | 'pulse' | 'prism';
+  ambientStyle:
+    | 'mist'
+    | 'lantern'
+    | 'pulse'
+    | 'prism'
+    | 'petal'
+    | 'rain'
+    | 'spotlight'
+    | 'aurora';
 }
 
 export const VISUAL_THEMES: Record<ThemeId, VisualTheme> = {
@@ -172,30 +180,177 @@ export const VISUAL_THEMES: Record<ThemeId, VisualTheme> = {
     whiteTileErrorFill: 'rgba(220, 38, 38, 0.82)',
     ambientStyle: 'prism',
   },
+  'sakura-mist': {
+    id: 'sakura-mist',
+    name: '樱吹雪',
+    englishName: 'Sakura Mist',
+    moodLabel: '春日庭院 · 晨岚落樱',
+    backdropUrl: '/src/assets/images/theme_sakura_mist_1796052223229.jpg',
+    isLight: true,
+    canvasBaseColor: '#fdf2f8',
+    scrimTop: 'rgba(255, 245, 248, 0.28)',
+    scrimBottom: 'rgba(251, 232, 238, 0.46)',
+    trackBg: 'rgba(255, 252, 253, 0.96)',
+    trackLaneAltBg: 'rgba(253, 243, 247, 0.96)',
+    trackBorder: 'rgba(190, 24, 93, 0.26)',
+    laneDivider: 'rgba(80, 7, 36, 0.1)',
+    tileFillTop: '#3d1c2b',
+    tileFillBottom: '#220e17',
+    tileHighlight: 'rgba(249, 168, 212, 0.6)',
+    tileHoldRibbon: '#be185d',
+    tileChordAccent: '#f472b6',
+    judgmentLineColor: '#be185d',
+    judgmentGlowColor: 'rgba(190, 24, 93, 0.28)',
+    hitPadBg: 'rgba(252, 236, 243, 0.96)',
+    hitPadActiveBg: 'rgba(190, 24, 93, 0.22)',
+    particleColors: ['#f472b6', '#fbcfe8', '#ffffff'],
+    spectrumColor: 'rgba(190, 24, 93, 0.42)',
+    accentHex: '#be185d',
+    accentTextHex: '#fff1f2',
+    hudSurface: 'rgba(255, 252, 253, 0.93)',
+    hudBorder: 'rgba(190, 24, 93, 0.22)',
+    hudTextPrimary: '#1f1218',
+    hudTextMuted: '#644653',
+    whiteTileErrorFill: 'rgba(220, 38, 38, 0.82)',
+    ambientStyle: 'petal',
+  },
+  'bamboo-rain': {
+    id: 'bamboo-rain',
+    name: '竹林听雨',
+    englishName: 'Bamboo Rain',
+    moodLabel: '水墨清音 · 青岚细雨',
+    backdropUrl: '/src/assets/images/theme_bamboo_rain_1796052225927.jpg',
+    isLight: true,
+    canvasBaseColor: '#ecfdf5',
+    scrimTop: 'rgba(240, 250, 246, 0.26)',
+    scrimBottom: 'rgba(216, 239, 229, 0.45)',
+    trackBg: 'rgba(252, 255, 253, 0.95)',
+    trackLaneAltBg: 'rgba(241, 249, 245, 0.95)',
+    trackBorder: 'rgba(5, 150, 105, 0.28)',
+    laneDivider: 'rgba(6, 78, 59, 0.11)',
+    tileFillTop: '#16352b',
+    tileFillBottom: '#0a1c16',
+    tileHighlight: 'rgba(110, 231, 183, 0.58)',
+    tileHoldRibbon: '#059669',
+    tileChordAccent: '#34d399',
+    judgmentLineColor: '#059669',
+    judgmentGlowColor: 'rgba(5, 150, 105, 0.28)',
+    hitPadBg: 'rgba(232, 245, 239, 0.96)',
+    hitPadActiveBg: 'rgba(5, 150, 105, 0.24)',
+    particleColors: ['#10b981', '#6ee7b7', '#ffffff'],
+    spectrumColor: 'rgba(5, 150, 105, 0.44)',
+    accentHex: '#047857',
+    accentTextHex: '#ecfdf5',
+    hudSurface: 'rgba(252, 255, 253, 0.93)',
+    hudBorder: 'rgba(4, 120, 87, 0.22)',
+    hudTextPrimary: '#0f241d',
+    hudTextMuted: '#426055',
+    whiteTileErrorFill: 'rgba(220, 38, 38, 0.82)',
+    ambientStyle: 'rain',
+  },
+  'crimson-opera': {
+    id: 'crimson-opera',
+    name: '朱砂剧场',
+    englishName: 'Crimson Opera',
+    moodLabel: '交响殿堂 · 丝绒金幕',
+    backdropUrl: '/src/assets/images/theme_crimson_opera_1796052225732.jpg',
+    isLight: false,
+    canvasBaseColor: '#1a0a0e',
+    scrimTop: 'rgba(20, 7, 11, 0.52)',
+    scrimBottom: 'rgba(18, 6, 10, 0.74)',
+    trackBg: 'rgba(252, 246, 242, 0.95)',
+    trackLaneAltBg: 'rgba(244, 235, 229, 0.95)',
+    trackBorder: 'rgba(225, 29, 72, 0.44)',
+    laneDivider: 'rgba(69, 10, 10, 0.13)',
+    tileFillTop: '#36131c',
+    tileFillBottom: '#19070c',
+    tileHighlight: 'rgba(253, 186, 116, 0.62)',
+    tileHoldRibbon: '#e11d48',
+    tileChordAccent: '#f59e0b',
+    judgmentLineColor: '#e11d48',
+    judgmentGlowColor: 'rgba(225, 29, 72, 0.34)',
+    hitPadBg: 'rgba(242, 230, 224, 0.96)',
+    hitPadActiveBg: 'rgba(225, 29, 72, 0.28)',
+    particleColors: ['#fb7185', '#fcd34d', '#fff1f2'],
+    spectrumColor: 'rgba(244, 63, 94, 0.5)',
+    accentHex: '#e11d48',
+    accentTextHex: '#fff1f2',
+    hudSurface: 'rgba(28, 10, 15, 0.9)',
+    hudBorder: 'rgba(244, 63, 94, 0.32)',
+    hudTextPrimary: '#fff5f5',
+    hudTextMuted: '#e2c2c9',
+    whiteTileErrorFill: 'rgba(220, 38, 38, 0.85)',
+    ambientStyle: 'spotlight',
+  },
+  'aurora-fjord': {
+    id: 'aurora-fjord',
+    name: '极光峡湾',
+    englishName: 'Aurora Fjord',
+    moodLabel: '北欧星夜 · 冰湖极光',
+    backdropUrl: '/src/assets/images/theme_aurora_fjord_1796052226254.jpg',
+    isLight: false,
+    canvasBaseColor: '#07141d',
+    scrimTop: 'rgba(6, 16, 24, 0.48)',
+    scrimBottom: 'rgba(5, 14, 22, 0.72)',
+    trackBg: 'rgba(243, 249, 252, 0.95)',
+    trackLaneAltBg: 'rgba(232, 242, 248, 0.95)',
+    trackBorder: 'rgba(45, 212, 191, 0.42)',
+    laneDivider: 'rgba(15, 23, 42, 0.12)',
+    tileFillTop: '#102938',
+    tileFillBottom: '#071520',
+    tileHighlight: 'rgba(94, 234, 212, 0.62)',
+    tileHoldRibbon: '#14b8a6',
+    tileChordAccent: '#38bdf8',
+    judgmentLineColor: '#14b8a6',
+    judgmentGlowColor: 'rgba(20, 184, 166, 0.34)',
+    hitPadBg: 'rgba(225, 239, 246, 0.96)',
+    hitPadActiveBg: 'rgba(20, 184, 166, 0.28)',
+    particleColors: ['#2dd4bf', '#7dd3fc', '#f0fdfa'],
+    spectrumColor: 'rgba(45, 212, 191, 0.5)',
+    accentHex: '#2dd4bf',
+    accentTextHex: '#042f2e',
+    hudSurface: 'rgba(8, 22, 33, 0.9)',
+    hudBorder: 'rgba(45, 212, 191, 0.3)',
+    hudTextPrimary: '#f0fdfa',
+    hudTextMuted: '#a5c8d4',
+    whiteTileErrorFill: 'rgba(220, 38, 38, 0.84)',
+    ambientStyle: 'aurora',
+  },
 };
 
 export const THEME_LIST: VisualTheme[] = Object.values(VISUAL_THEMES);
 
 /**
  * Classifies an audio track's acoustic signature (BPM, brightness, bass punch,
- * and energy dynamics) into the most fitting dynamic background theme.
+ * and energy dynamics) into the most fitting dynamic background theme across
+ * our 8 illustrated visual styles.
  */
 export function selectThemeFromAudioFeatures(features: AudioFeatures): ThemeId {
-  const { bpm, brightness, bassRatio, averageEnergy } = features;
+  const { bpm, brightness, bassRatio, averageEnergy, dynamicRange } = features;
 
-  // High-tempo or heavy bass electronic pulse
+  // High-tempo heavy bass electronic pulse
   if (bpm >= 134 || (bassRatio >= 0.56 && averageEnergy >= 0.44)) {
-    return 'obsidian-pulse';
+    return dynamicRange >= 0.58 && brightness < 0.42
+      ? 'crimson-opera'
+      : 'obsidian-pulse';
   }
 
-  // Bright, airy harmonic timbre (celesta, bell, acoustic pop)
+  // Bright, airy harmonic timbre (celesta, bell, acoustic pop, spring piano)
   if (brightness >= 0.44 && bassRatio < 0.44) {
-    return 'cerulean-glass';
+    return bpm <= 108 ? 'sakura-mist' : 'cerulean-glass';
   }
 
-  // Warm mid-tempo swing / jazz / groove tracks
+  // Dramatic mid-tempo orchestral / high dynamic contrast
   if (bpm >= 115 && bpm < 134) {
-    return 'amber-dusk';
+    if (dynamicRange >= 0.58) {
+      return 'crimson-opera';
+    }
+    return brightness >= 0.38 ? 'aurora-fjord' : 'amber-dusk';
+  }
+
+  // Serene gentle acoustic / bamboo-like mid-low brightness
+  if (bpm >= 95 && bpm < 115 && brightness >= 0.32 && bassRatio < 0.42) {
+    return 'bamboo-rain';
   }
 
   // Calm, lyrical, classical / nocturnal ballads

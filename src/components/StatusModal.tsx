@@ -1,4 +1,4 @@
-import { ArrowRight, Home, Play, RotateCcw, Star } from 'lucide-react';
+import { ArrowRight, Home, Play, RotateCcw, Star, Trophy } from 'lucide-react';
 import type { VisualTheme } from '../game/themes';
 import type { GamePhase, RunStatsSnapshot, StageConfig } from '../game/types';
 
@@ -8,10 +8,19 @@ interface StatusModalProps {
   theme: VisualTheme;
   snapshot: RunStatsSnapshot;
   hasNextStage: boolean;
+  isNewBest?: boolean;
   onResume: () => void;
   onRestart: () => void;
   onNextStage: () => void;
   onReturnTitle: () => void;
+  onOpenScoreHistory: () => void;
+}
+
+function formatSurvival(sec: number): string {
+  const whole = Math.max(0, Math.floor(sec));
+  const m = Math.floor(whole / 60);
+  const s = whole % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
 }
 
 export function StatusModal({
@@ -20,15 +29,18 @@ export function StatusModal({
   theme,
   snapshot,
   hasNextStage,
+  isNewBest = false,
   onResume,
   onRestart,
   onNextStage,
   onReturnTitle,
+  onOpenScoreHistory,
 }: StatusModalProps) {
   if (phase !== 'paused' && phase !== 'victory' && phase !== 'gameover') {
     return null;
   }
 
+  const isEndless = snapshot.mode === 'endless';
   const cardBg = theme.isLight
     ? 'rgba(255, 255, 255, 0.96)'
     : 'rgba(13, 20, 36, 0.95)';
@@ -41,19 +53,27 @@ export function StatusModal({
 
   const heading =
     phase === 'paused'
-      ? '演奏已暂停'
+      ? isEndless
+        ? '无尽挑战已暂停'
+        : '演奏已暂停'
       : phase === 'victory'
         ? '曲目演奏完成'
-        : '演奏中断';
+        : isEndless
+          ? '无尽挑战结束'
+          : '演奏中断';
 
   const subtext =
     phase === 'paused'
-      ? `${stage.title} · ${stage.bpm} BPM`
+      ? isEndless
+        ? `${stage.title} · 第 ${snapshot.endlessLap} 轮 (${snapshot.speedMultiplier.toFixed(2)}×)`
+        : `${stage.title} · ${stage.bpm} BPM`
       : phase === 'victory'
         ? `${stage.title} · 已完成全部节奏模块`
-        : snapshot.whiteTileCount > 0
-          ? '踩中白块或漏击黑块耗尽了生命值'
-          : '漏击黑块耗尽了生命值';
+        : isEndless
+          ? `${stage.title} · 坚持 ${formatSurvival(snapshot.survivalSec)} · 峰值 ${snapshot.speedMultiplier.toFixed(2)}×`
+          : snapshot.whiteTileCount > 0
+            ? '踩中白块或漏击黑块耗尽了生命值'
+            : '漏击黑块耗尽了生命值';
 
   return (
     <div
@@ -69,7 +89,7 @@ export function StatusModal({
       >
         <div className="text-center">
           <div className="text-xs font-medium" style={{ color: theme.accentHex }}>
-            {stage.difficultyLabel} · {theme.name}
+            {isEndless ? '无尽模式' : stage.difficultyLabel} · {theme.name}
           </div>
           <h2
             id="status-modal-title"
@@ -82,7 +102,17 @@ export function StatusModal({
             {subtext}
           </p>
 
-          {phase === 'victory' && (
+          {phase !== 'paused' && isNewBest && (
+            <div
+              className="mt-2 inline-flex items-center justify-center gap-1.5 text-xs font-bold"
+              style={{ color: theme.accentHex }}
+            >
+              <Trophy className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>已刷新{isEndless ? '无尽' : '关卡'}最高分纪录</span>
+            </div>
+          )}
+
+          {phase === 'victory' && !isEndless && (
             <div
               className="flex items-center justify-center gap-2 mt-3"
               aria-label={`获得 ${snapshot.stars} 星评级`}
@@ -115,7 +145,7 @@ export function StatusModal({
               {snapshot.score.toLocaleString('zh-CN')}
             </div>
             <div className="text-[10px] font-mono-num" style={{ color: textMuted }}>
-              最高 {snapshot.bestScore.toLocaleString('zh-CN')}
+              最高 {Math.max(snapshot.bestScore, snapshot.score).toLocaleString('zh-CN')}
             </div>
           </div>
 
@@ -142,18 +172,22 @@ export function StatusModal({
             style={{ backgroundColor: tileBg, borderColor: borderCol }}
           >
             <div className="text-[11px]" style={{ color: textMuted }}>
-              {phase === 'victory' ? '完美判定' : '完成进度'}
+              {isEndless ? '完成轮次' : phase === 'victory' ? '完美判定' : '完成进度'}
             </div>
             <div
               className="font-display text-lg font-extrabold tabular-nums mt-0.5"
               style={{ color: textMain }}
             >
-              {phase === 'victory'
-                ? snapshot.perfectCount
-                : `${Math.round(snapshot.progressRatio * 100)}%`}
+              {isEndless
+                ? `第 ${snapshot.endlessLap} 轮`
+                : phase === 'victory'
+                  ? snapshot.perfectCount
+                  : `${Math.round(snapshot.progressRatio * 100)}%`}
             </div>
             <div className="text-[10px] font-mono-num" style={{ color: textMuted }}>
-              {snapshot.resolvedTiles}/{snapshot.totalTiles} 块
+              {isEndless
+                ? `${formatSurvival(snapshot.survivalSec)} · ${snapshot.resolvedTiles} 块`
+                : `${snapshot.resolvedTiles}/${snapshot.totalTiles} 块`}
             </div>
           </div>
         </div>
@@ -173,7 +207,7 @@ export function StatusModal({
               <Play className="w-5 h-5 fill-current" />
               <span>继续演奏</span>
             </button>
-          ) : phase === 'victory' && hasNextStage ? (
+          ) : phase === 'victory' && !isEndless && hasNextStage ? (
             <button
               type="button"
               data-start="true"
@@ -199,7 +233,7 @@ export function StatusModal({
               }}
             >
               <RotateCcw className="w-5 h-5" />
-              <span>再试一次</span>
+              <span>{isEndless ? '再次挑战无尽' : '再试一次'}</span>
             </button>
           )}
 
@@ -232,6 +266,22 @@ export function StatusModal({
               <span>返回选曲</span>
             </button>
           </div>
+
+          {phase !== 'paused' && (
+            <button
+              type="button"
+              onClick={onOpenScoreHistory}
+              className="w-full min-h-[42px] rounded-xl border text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+              style={{
+                backgroundColor: 'transparent',
+                borderColor: borderCol,
+                color: textMain,
+              }}
+            >
+              <Trophy className="w-4 h-4" style={{ color: theme.accentHex }} />
+              <span>查看历史战绩</span>
+            </button>
+          )}
         </div>
       </div>
     </div>

@@ -213,3 +213,112 @@ test('Test 3: Different musical styles auto-select distinct dynamic background t
     lineupB.map((s) => s.synthTrackId).join(','),
   );
 });
+
+test('Test 4: Endless Mode streams progressive laps, escalates speed, reports signed timingDeltaMs, and never triggers premature victory', () => {
+  const stages = pickDefaultThreeStages(20261129, 1.0);
+  const stage = stages[0];
+  assert.ok(stage.chart && stage.analysis);
+
+  const engine = new RhythmGameEngine(stage.chart, stage.starThresholds, 0, {
+    mode: 'endless',
+    analysis: stage.analysis,
+    ratioScale: 1.0,
+  });
+
+  const initialTileCount = engine.tileStates.length;
+  const firstTile = engine.tileStates[0].tile;
+  const secondTile = engine.tileStates[1].tile;
+
+  // Early hit should yield negative timingDeltaMs
+  const earlyRes = engine.handleLanePress(firstTile.lane, firstTile.timeSec - 0.045);
+  assert.equal(earlyRes.hit, true);
+  assert.ok(
+    typeof earlyRes.timingDeltaMs === 'number' && earlyRes.timingDeltaMs < -30,
+    `Expected negative timingDeltaMs for early hit, got ${earlyRes.timingDeltaMs}`,
+  );
+
+  // Late hit should yield positive timingDeltaMs
+  const lateRes = engine.handleLanePress(secondTile.lane, secondTile.timeSec + 0.05);
+  assert.equal(lateRes.hit, true);
+  assert.ok(
+    typeof lateRes.timingDeltaMs === 'number' && lateRes.timingDeltaMs > 30,
+    `Expected positive timingDeltaMs for late hit, got ${lateRes.timingDeltaMs}`,
+  );
+
+  // Hit all remaining tiles through Lap 1 and advance past the track duration
+  let simTime = 0;
+  const lap1End = stage.chart.durationSec;
+  while (simTime < lap1End + 2.5) {
+    for (let i = engine.getScanStartIndex(); i < engine.tileStates.length; i++) {
+      const ts = engine.tileStates[i];
+      if (!ts.hit && !ts.missed && Math.abs(ts.tile.timeSec - simTime) <= 0.03) {
+        engine.handleLanePress(ts.tile.lane, ts.tile.timeSec);
+      }
+    }
+    engine.tick(simTime, 0.02);
+    simTime += 0.02;
+  }
+
+  // Must still be playing (no premature victory), have streamed additional tiles, entered lap >= 2, and accelerated speed
+  assert.equal(engine.outcome, 'playing');
+  assert.ok(
+    engine.tileStates.length > initialTileCount,
+    `Expected endless mode to stream more tiles (${engine.tileStates.length} > ${initialTileCount})`,
+  );
+  assert.ok(engine.endlessLap >= 2, `Expected endlessLap >= 2, got ${engine.endlessLap}`);
+  assert.ok(
+    engine.currentSpeedFactor > 1.0,
+    `Expected speed multiplier > 1.0 on lap ${engine.endlessLap}, got ${engine.currentSpeedFactor}`,
+  );
+  assert.ok(
+    engine.getCurrentScrollSeconds() < stage.chart.scrollSeconds,
+    'Scroll duration should shorten as endless speed escalates',
+  );
+});
+
+test('Test 5: Expanded 8 visual themes are all defined with valid palettes and acoustic classification covers distinct moods', async () => {
+  const { THEME_LIST, selectThemeFromAudioFeatures } = await import('./themes');
+  assert.equal(THEME_LIST.length, 8, `Expected 8 visual themes, got ${THEME_LIST.length}`);
+
+  const ids = new Set<string>();
+  for (const t of THEME_LIST) {
+    assert.ok(!ids.has(t.id), `Duplicate theme id: ${t.id}`);
+    ids.add(t.id);
+    assert.ok(t.backdropUrl.startsWith('/src/assets/images/'), `Invalid backdropUrl for ${t.id}`);
+    assert.ok(t.name.length >= 2);
+  }
+
+  const makeFeatures = (
+    bpm: number,
+    brightness: number,
+    bassRatio: number,
+    averageEnergy: number,
+    dynamicRange: number,
+  ) => ({
+    bpm,
+    beatDurationSec: 60 / bpm,
+    durationSec: 30,
+    brightness,
+    bassRatio,
+    averageEnergy,
+    dynamicRange,
+    onsetDensity: 2.2,
+  });
+
+  const samples = [
+    selectThemeFromAudioFeatures(makeFeatures(92, 0.62, 0.28, 0.32, 0.4)), // sakura-mist
+    selectThemeFromAudioFeatures(makeFeatures(120, 0.62, 0.30, 0.48, 0.42)), // cerulean-glass
+    selectThemeFromAudioFeatures(makeFeatures(102, 0.36, 0.30, 0.35, 0.38)), // bamboo-rain
+    selectThemeFromAudioFeatures(makeFeatures(84, 0.24, 0.38, 0.28, 0.35)), // ink-nocturne
+    selectThemeFromAudioFeatures(makeFeatures(124, 0.40, 0.48, 0.55, 0.45)), // aurora-fjord
+    selectThemeFromAudioFeatures(makeFeatures(122, 0.30, 0.48, 0.50, 0.42)), // amber-dusk
+    selectThemeFromAudioFeatures(makeFeatures(126, 0.34, 0.50, 0.62, 0.65)), // crimson-opera
+    selectThemeFromAudioFeatures(makeFeatures(148, 0.60, 0.65, 0.78, 0.50)), // obsidian-pulse
+  ];
+  const uniqueClassified = new Set(samples);
+  assert.equal(
+    uniqueClassified.size,
+    8,
+    `Expected acoustic classifier to reach all 8 themes, got ${uniqueClassified.size}`,
+  );
+});

@@ -9,14 +9,14 @@ export function TitleEmblem({ theme }: TitleEmblemProps) {
   const subInk = theme.isLight ? '#334155' : '#cbd5e1';
 
   return (
-    <div className="flex items-center gap-3.5">
+    <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0">
       <svg
         width="48"
         height="48"
         viewBox="0 0 48 48"
         fill="none"
         aria-hidden="true"
-        className="shrink-0"
+        className="w-10 h-10 sm:w-12 sm:h-12 shrink-0"
       >
         <rect
           x="3"
@@ -52,16 +52,17 @@ export function TitleEmblem({ theme }: TitleEmblemProps) {
 
       <div className="min-w-0">
         <h1
-          className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight leading-none"
+          className="font-display text-lg sm:text-3xl font-extrabold tracking-tight leading-none whitespace-nowrap"
           style={{ color: strokeMain }}
         >
           音律黑块
         </h1>
         <p
-          className="text-xs sm:text-sm font-medium tracking-wide mt-1"
+          className="text-[11px] sm:text-sm font-medium tracking-wide mt-1 truncate"
           style={{ color: subInk }}
         >
-          Rhythm Tiles · 音乐节拍动态编谱
+          <span className="hidden sm:inline">Rhythm Tiles · 音乐节拍动态编谱</span>
+          <span className="sm:hidden">Rhythm Tiles</span>
         </p>
       </div>
     </div>
