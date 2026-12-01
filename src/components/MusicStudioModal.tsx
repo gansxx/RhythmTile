@@ -1,13 +1,32 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Clock,
+  Dices,
+  Eye,
+  EyeOff,
+  KeyRound,
   Loader2,
   Music,
   Play,
+  ShieldCheck,
+  Shuffle,
   Sparkles,
   Upload,
   X,
 } from 'lucide-react';
+import {
+  AI_CATEGORY_TABS,
+  AI_DURATION_OPTIONS,
+  AI_PROMPT_TEMPLATES,
+  generateRandomAiMusicIdea,
+  resolveLyriaModelForDuration,
+} from '../game/aiPromptLibrary';
+import type {
+  AiDurationSec,
+  AiPromptCategory,
+  LyriaModelId,
+} from '../game/aiPromptLibrary';
 import { analyzePcmSamples } from '../game/audioAnalyzer';
 import { generateProportionalChart } from '../game/rhythmGenerator';
 import { THEME_LIST, VISUAL_THEMES } from '../game/themes';
@@ -38,8 +57,11 @@ interface AnalyzedCustomTrack {
 interface MusicStudioModalProps {
   open: boolean;
   initialTab: 'upload' | 'lyria';
+  initialShowKeySettings?: boolean;
   activeTheme: VisualTheme;
   defaultRatioScale: RatioScalePreset;
+  sessionApiKey: string;
+  onChangeSessionApiKey: (nextKey: string) => void;
   onClose: () => void;
   onAdoptAndPlay: (
     stage: StageConfig,
@@ -49,59 +71,78 @@ interface MusicStudioModalProps {
   ) => void;
 }
 
-const LYRIA_PROMPT_PRESETS = [
-  {
-    label: '午夜爵士钢琴',
-    prompt:
-      'Smooth midnight Tokyo jazz piano trio with warm upright bass and subtle brush snare swing, 122 BPM, clear melodic accents',
-    bpmHint: 122,
-  },
-  {
-    label: '东方竹笛电音',
-    prompt:
-      'Energetic melodic electronic dance track blending crisp bamboo flute arpeggios with punchy bass drops, 140 BPM',
-    bpmHint: 140,
-  },
-  {
-    label: '琉璃晨光圆舞',
-    prompt:
-      'Bright shimmering celesta and acoustic strings waltz with uplifting rhythmic piano motifs, 116 BPM',
-    bpmHint: 116,
-  },
-];
+interface ServerHealthStatus {
+  envKeyConfigured: boolean;
+  envKeyName: string | null;
+}
 
 const RATIO_ORDER: BeatRatioKey[] = ['1/4', '1/3', '1/2', '2/3', '1', '3/2', '2'];
 
 export function MusicStudioModal({
   open,
   initialTab,
+  initialShowKeySettings = false,
   activeTheme,
   defaultRatioScale,
+  sessionApiKey,
+  onChangeSessionApiKey,
   onClose,
   onAdoptAndPlay,
 }: MusicStudioModalProps) {
   const [tab, setTab] = useState<'upload' | 'lyria'>(initialTab);
-
-  useEffect(() => {
-    if (open) {
-      setTab(initialTab);
-      setErrorMsg(null);
-    }
-  }, [open, initialTab]);
   const [ratioScale, setRatioScale] = useState<RatioScalePreset>(defaultRatioScale);
   const [analyzing, setAnalyzing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [analyzedTrack, setAnalyzedTrack] = useState<AnalyzedCustomTrack | null>(null);
 
+  // Ephemeral API Key Settings (in-memory only, never stored on disk)
+  const [showKeySettings, setShowKeySettings] = useState(initialShowKeySettings);
+  const [revealKey, setRevealKey] = useState(false);
+  const [serverHealth, setServerHealth] = useState<ServerHealthStatus>({
+    envKeyConfigured: false,
+    envKeyName: null,
+  });
+
   // Lyria form state
-  const [lyriaPrompt, setLyriaPrompt] = useState(LYRIA_PROMPT_PRESETS[0].prompt);
-  const [lyriaModel, setLyriaModel] = useState<'lyria-3-clip-preview' | 'lyria-3-pro-preview'>(
-    'lyria-3-clip-preview',
+  const [templateCategory, setTemplateCategory] = useState<AiPromptCategory>('all');
+  const [activeTemplateId, setActiveTemplateId] = useState<string>(
+    AI_PROMPT_TEMPLATES[0].id,
   );
-  const [lyriaBpmHint, setLyriaBpmHint] = useState<number>(122);
+  const [lyriaTitle, setLyriaTitle] = useState<string>(AI_PROMPT_TEMPLATES[0].title);
+  const [lyriaPrompt, setLyriaPrompt] = useState<string>(AI_PROMPT_TEMPLATES[0].prompt);
+  const [lyriaDurationSec, setLyriaDurationSec] = useState<AiDurationSec>(30);
+  const [lyriaModel, setLyriaModel] = useState<LyriaModelId>('lyria-3-clip-preview');
+  const [lyriaBpmHint, setLyriaBpmHint] = useState<number>(
+    AI_PROMPT_TEMPLATES[0].bpmHint,
+  );
   const [lyriaLoading, setLyriaLoading] = useState(false);
+  const [lyriaStatusText, setLyriaStatusText] = useState<string>('');
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setTab(initialTab);
+    setShowKeySettings(initialShowKeySettings);
+    setErrorMsg(null);
+    let cancelled = false;
+    void fetch('/api/health')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { envKeyConfigured?: boolean; envKeyName?: string | null } | null) => {
+        if (!cancelled && data) {
+          setServerHealth({
+            envKeyConfigured: Boolean(data.envKeyConfigured),
+            envKeyName: data.envKeyName ?? null,
+          });
+        }
+      })
+      .catch(() => {
+        // Ignore offline/standalone preview fetch failure
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, initialTab, initialShowKeySettings]);
 
   if (!open) return null;
 
@@ -118,6 +159,13 @@ export function MusicStudioModal({
   const textMain = currentTheme.isLight ? '#0f172a' : '#f8fafc';
   const textMuted = currentTheme.isLight ? '#475569' : '#cbd5e1';
   const borderCol = currentTheme.hudBorder;
+
+  const filteredTemplates =
+    templateCategory === 'all'
+      ? AI_PROMPT_TEMPLATES
+      : AI_PROMPT_TEMPLATES.filter((t) => t.category === templateCategory);
+
+  const hasUserKey = sessionApiKey.trim().length > 0;
 
   const buildAnalyzedTrack = (
     title: string,
@@ -178,7 +226,6 @@ export function MusicStudioModal({
       );
     } finally {
       setAnalyzing(false);
-      // Reset file input so re-selecting same file triggers onChange
       e.target.value = '';
     }
   };
@@ -196,25 +243,70 @@ export function MusicStudioModal({
     });
   };
 
-  const handleLyriaGenerate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = lyriaPrompt.trim();
+  const handleSelectDuration = (nextDuration: AiDurationSec) => {
+    setLyriaDurationSec(nextDuration);
+    setLyriaModel(resolveLyriaModelForDuration(nextDuration));
+  };
+
+  const handleApplyTemplate = (tplId: string) => {
+    const tpl = AI_PROMPT_TEMPLATES.find((t) => t.id === tplId);
+    if (!tpl) return;
+    setActiveTemplateId(tpl.id);
+    setLyriaTitle(tpl.title);
+    setLyriaPrompt(tpl.prompt);
+    setLyriaBpmHint(tpl.bpmHint);
+    setLyriaDurationSec(tpl.defaultDurationSec);
+    setLyriaModel(resolveLyriaModelForDuration(tpl.defaultDurationSec));
+    setErrorMsg(null);
+  };
+
+  const handleRollRandomIdea = () => {
+    const idea = generateRandomAiMusicIdea(lyriaTitle);
+    setActiveTemplateId('');
+    setLyriaTitle(`随机 · ${idea.title}`);
+    setLyriaPrompt(idea.prompt);
+    setLyriaBpmHint(idea.bpmHint);
+    setErrorMsg(null);
+    return idea;
+  };
+
+  const runLyriaGeneration = async (params: {
+    prompt: string;
+    title: string;
+    bpmHint: number;
+    durationSec: AiDurationSec;
+    model: LyriaModelId;
+  }) => {
+    const trimmed = params.prompt.trim();
     if (!trimmed) {
-      setErrorMsg('请输入 Lyria AI 音乐创作提示词。');
+      setErrorMsg('请输入 Lyria AI 音乐创作提示词，或点击“随机 AI 音乐一键生成”。');
       return;
     }
 
     setErrorMsg(null);
     setLyriaLoading(true);
+    setLyriaStatusText(
+      `正在调用 ${params.model === 'lyria-3-pro-preview' ? 'Lyria Pro' : 'Lyria Clip'} 生成 ${params.durationSec} 秒曲目…`,
+    );
 
     try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      const ephemeralKey = sessionApiKey.trim();
+      if (ephemeralKey) {
+        headers['x-user-gemini-key'] = ephemeralKey;
+      }
+
       const resp = await fetch('/api/lyria/generate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           prompt: trimmed,
-          model: lyriaModel,
-          bpmHint: lyriaBpmHint,
+          model: params.model,
+          bpmHint: params.bpmHint,
+          durationSec: params.durationSec,
+          titleHint: params.title,
         }),
       });
       const data = (await resp.json()) as {
@@ -227,11 +319,16 @@ export function MusicStudioModal({
         throw new Error(data.error || `Lyria 请求失败 (${resp.status})`);
       }
 
+      setLyriaStatusText('音频生成成功，正在解码并提取节拍模块…');
       const { audioBuffer, monoPcm, sampleRate, rawBytes, mimeType } =
-        await audioPlayer.decodeDataUrl(data.audioDataUrl);
-      const shortTitle = `Lyria · ${trimmed.slice(0, 14)}${trimmed.length > 14 ? '…' : ''}`;
+        await audioPlayer.decodeDataUrl(data.audioDataUrl, params.durationSec);
+
+      const cleanTitle = params.title.trim()
+        ? `Lyria · ${params.title.trim()}`
+        : `Lyria · ${trimmed.slice(0, 14)}${trimmed.length > 14 ? '…' : ''}`;
+
       const result = buildAnalyzedTrack(
-        shortTitle,
+        cleanTitle,
         'lyria',
         audioBuffer,
         rawBytes,
@@ -248,7 +345,30 @@ export function MusicStudioModal({
       );
     } finally {
       setLyriaLoading(false);
+      setLyriaStatusText('');
     }
+  };
+
+  const handleLyriaGenerate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runLyriaGeneration({
+      prompt: lyriaPrompt,
+      title: lyriaTitle,
+      bpmHint: lyriaBpmHint,
+      durationSec: lyriaDurationSec,
+      model: lyriaModel,
+    });
+  };
+
+  const handleRandomGenerateNow = async () => {
+    const idea = handleRollRandomIdea();
+    await runLyriaGeneration({
+      prompt: idea.prompt,
+      title: `随机 · ${idea.title}`,
+      bpmHint: idea.bpmHint,
+      durationSec: lyriaDurationSec,
+      model: lyriaModel,
+    });
   };
 
   const handleConfirmPlay = () => {
@@ -307,16 +427,16 @@ export function MusicStudioModal({
           className="px-5 py-4 border-b flex items-center justify-between gap-3 shrink-0"
           style={{ borderColor: borderCol }}
         >
-          <div>
+          <div className="min-w-0">
             <h2
               id="music-studio-heading"
-              className="font-display text-lg font-bold"
+              className="font-display text-lg font-bold truncate"
               style={{ color: textMain }}
             >
-              音乐工坊 · 节拍解析与 Lyria AI 接口
+              音乐工坊 · 节拍解析与 Lyria AI 作曲
             </h2>
-            <p className="text-xs mt-0.5" style={{ color: textMuted }}>
-              导入本地音频或调用 Google Lyria 作曲，自动生成成比率的节奏模块并切换背景风格
+            <p className="text-xs mt-0.5 truncate" style={{ color: textMuted }}>
+              导入本地音频或用 AI 模板 / 随机灵感生成曲目，自动编谱并离线保存
             </p>
           </div>
           <button
@@ -427,27 +547,229 @@ export function MusicStudioModal({
                   </span>
                   {!analyzedTrack && (
                     <span className="text-xs" style={{ color: textMuted }}>
-                      自动检测 BPM 与音乐段落能量，生成多比率复合节奏模块与匹配视觉主题
+                      自动检测 BPM 与音乐段落能量，生成多比率复合节奏模块并持久化到本地曲库
                     </span>
                   )}
                 </div>
               </label>
             </div>
           ) : (
-            <form onSubmit={handleLyriaGenerate} className="space-y-3.5">
+            <form onSubmit={handleLyriaGenerate} className="space-y-4">
+              {/* Ephemeral Session API Key Setting (Zero Persistence) */}
+              <div
+                className="rounded-xl border p-3 space-y-2.5"
+                style={{ backgroundColor: innerBg, borderColor: borderCol }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <KeyRound
+                      className="w-4 h-4 shrink-0"
+                      style={{ color: currentTheme.accentHex }}
+                    />
+                    <div className="min-w-0">
+                      <div
+                        className="text-xs font-semibold truncate"
+                        style={{ color: textMain }}
+                      >
+                        API 密钥设置（临时会话 · 不留存密钥）
+                      </div>
+                      <div className="text-[11px] truncate" style={{ color: textMuted }}>
+                        {hasUserKey
+                          ? '当前优先使用您传入的临时密钥（刷新即清除）'
+                          : serverHealth.envKeyConfigured
+                            ? `已就绪 · 使用环境密钥 (${serverHealth.envKeyName ?? 'env'})`
+                            : '未检测到环境密钥，可在此临时传入个人 Gemini API Key'}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="toggle-key-settings"
+                    onClick={() => setShowKeySettings((v) => !v)}
+                    aria-expanded={showKeySettings}
+                    className="min-h-[34px] px-2.5 rounded-lg border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                    style={{
+                      backgroundColor: surfaceBg,
+                      borderColor: borderCol,
+                      color: textMain,
+                    }}
+                  >
+                    {showKeySettings ? '收起设置' : hasUserKey ? '修改临时密钥' : '传入密钥'}
+                  </button>
+                </div>
+
+                {showKeySettings && (
+                  <div className="pt-2 border-t space-y-2" style={{ borderColor: borderCol }}>
+                    <label
+                      htmlFor="ephemeral-api-key-input"
+                      className="block text-[11px] font-medium"
+                      style={{ color: textMuted }}
+                    >
+                      自定义 Gemini / Lyria API Key（留空则自动使用服务端环境密钥）
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        id="ephemeral-api-key-input"
+                        data-testid="ephemeral-api-key-input"
+                        type={revealKey ? 'text' : 'password'}
+                        value={sessionApiKey}
+                        onChange={(e) => onChangeSessionApiKey(e.target.value)}
+                        autoComplete="off"
+                        autoCorrect="off"
+                        autoCapitalize="off"
+                        spellCheck={false}
+                        placeholder="粘贴您的 Gemini API Key（仅本次会话内存生效）"
+                        className="flex-1 min-h-[40px] rounded-xl border px-3 text-xs font-mono-num outline-none"
+                        style={{
+                          backgroundColor: surfaceBg,
+                          borderColor: borderCol,
+                          color: textMain,
+                        }}
+                      />
+                      <button
+                        type="button"
+                        aria-label={revealKey ? '隐藏密钥' : '显示密钥'}
+                        onClick={() => setRevealKey((v) => !v)}
+                        className="w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 cursor-pointer"
+                        style={{
+                          backgroundColor: surfaceBg,
+                          borderColor: borderCol,
+                          color: textMain,
+                        }}
+                      >
+                        {revealKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                      {hasUserKey && (
+                        <button
+                          type="button"
+                          onClick={() => onChangeSessionApiKey('')}
+                          className="min-h-[40px] px-2.5 rounded-xl border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                          style={{
+                            backgroundColor: surfaceBg,
+                            borderColor: borderCol,
+                            color: textMain,
+                          }}
+                        >
+                          清除
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[11px]" style={{ color: textMuted }}>
+                      <ShieldCheck
+                        className="w-3.5 h-3.5 shrink-0"
+                        style={{ color: currentTheme.accentHex }}
+                      />
+                      <span>
+                        安全承诺：密钥仅保留在当前页面内存，绝不写入 localStorage、IndexedDB 或服务器日志。
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* 10 Categorized AI Prompt Templates */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium" style={{ color: textMuted }}>
+                    AI 音乐提示词模板（{AI_PROMPT_TEMPLATES.length} 套曲风模板）
+                  </span>
+                  <div
+                    className="flex items-center gap-1 flex-wrap"
+                    role="tablist"
+                    aria-label="提示词模板分类"
+                  >
+                    {AI_CATEGORY_TABS.map((cat) => {
+                      const active = templateCategory === cat.id;
+                      return (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => setTemplateCategory(cat.id)}
+                          className="px-2 py-1 rounded-lg text-[11px] font-medium cursor-pointer transition-colors"
+                          style={{
+                            backgroundColor: active
+                              ? currentTheme.accentHex
+                              : innerBg,
+                            color: active ? currentTheme.accentTextHex : textMuted,
+                          }}
+                        >
+                          {cat.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 max-h-[144px] overflow-y-auto pr-0.5">
+                  {filteredTemplates.map((tpl) => {
+                    const selected = activeTemplateId === tpl.id;
+                    return (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => handleApplyTemplate(tpl.id)}
+                        aria-pressed={selected}
+                        className="rounded-xl border px-2.5 py-2 text-left transition-colors cursor-pointer"
+                        style={{
+                          backgroundColor: selected ? surfaceBg : innerBg,
+                          borderColor: selected
+                            ? currentTheme.accentHex
+                            : borderCol,
+                        }}
+                      >
+                        <div
+                          className="text-xs font-semibold truncate"
+                          style={{ color: textMain }}
+                        >
+                          {tpl.title}
+                        </div>
+                        <div
+                          className="text-[10px] font-mono-num mt-0.5 truncate"
+                          style={{ color: selected ? currentTheme.accentHex : textMuted }}
+                        >
+                          {tpl.bpmHint} BPM · {tpl.defaultDurationSec}s · {tpl.categoryLabel}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Prompt Editor + Quick Randomize Button */}
               <div>
-                <label
-                  htmlFor="lyria-prompt"
-                  className="block text-xs font-medium mb-1.5"
-                  style={{ color: textMuted }}
-                >
-                  音乐风格与情绪描述（将通过服务端调用 Google Lyria API）
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label
+                    htmlFor="lyria-prompt"
+                    className="text-xs font-medium"
+                    style={{ color: textMuted }}
+                  >
+                    音乐风格与情绪提示词（{lyriaTitle || '自定义创作'}）
+                  </label>
+                  <button
+                    type="button"
+                    data-testid="roll-random-prompt"
+                    onClick={handleRollRandomIdea}
+                    className="px-2.5 py-1 rounded-lg border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                    style={{
+                      backgroundColor: innerBg,
+                      borderColor: borderCol,
+                      color: textMain,
+                    }}
+                  >
+                    <Shuffle className="w-3.5 h-3.5" style={{ color: currentTheme.accentHex }} />
+                    <span>换个随机灵感</span>
+                  </button>
+                </div>
                 <textarea
                   id="lyria-prompt"
                   rows={3}
                   value={lyriaPrompt}
-                  onChange={(e) => setLyriaPrompt(e.target.value)}
+                  onChange={(e) => {
+                    setLyriaPrompt(e.target.value);
+                    setActiveTemplateId('');
+                  }}
                   placeholder="例如：轻快的午夜爵士钢琴独奏，带清脆鼓点，124 BPM..."
                   className="w-full rounded-xl border px-3.5 py-2.5 text-sm outline-none resize-none"
                   style={{
@@ -456,28 +778,70 @@ export function MusicStudioModal({
                     color: textMain,
                   }}
                 />
-                <div className="flex flex-wrap gap-1.5 mt-2">
-                  {LYRIA_PROMPT_PRESETS.map((preset) => (
-                    <button
-                      key={preset.label}
-                      type="button"
-                      onClick={() => {
-                        setLyriaPrompt(preset.prompt);
-                        setLyriaBpmHint(preset.bpmHint);
-                      }}
-                      className="px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer"
-                      style={{
-                        backgroundColor: innerBg,
-                        borderColor: borderCol,
-                        color: textMain,
-                      }}
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
+              </div>
+
+              {/* AI Music Duration Control Options */}
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <span
+                    className="text-xs font-medium flex items-center gap-1.5"
+                    style={{ color: textMuted }}
+                  >
+                    <Clock className="w-3.5 h-3.5" />
+                    <span>AI 生成音乐长度控制</span>
+                  </span>
+                  <span className="text-[11px] font-mono-num" style={{ color: currentTheme.accentHex }}>
+                    {lyriaDurationSec <= 30
+                      ? 'Lyria Clip · ≤30秒快速生成'
+                      : 'Lyria Pro · 完整曲目生成'}
+                  </span>
+                </div>
+                <div
+                  className="grid grid-cols-5 gap-1.5"
+                  role="group"
+                  aria-label="音乐长度选择"
+                >
+                  {AI_DURATION_OPTIONS.map((opt) => {
+                    const active = lyriaDurationSec === opt.seconds;
+                    return (
+                      <button
+                        key={opt.seconds}
+                        type="button"
+                        data-testid={`duration-${opt.seconds}`}
+                        aria-pressed={active}
+                        onClick={() => handleSelectDuration(opt.seconds)}
+                        className="min-h-[44px] px-1.5 py-1.5 rounded-xl border text-center transition-colors cursor-pointer"
+                        style={{
+                          backgroundColor: active
+                            ? currentTheme.accentHex
+                            : innerBg,
+                          borderColor: active
+                            ? currentTheme.accentHex
+                            : borderCol,
+                          color: active ? currentTheme.accentTextHex : textMain,
+                        }}
+                      >
+                        <div className="text-xs font-mono-num font-bold">
+                          {opt.label}
+                        </div>
+                        <div
+                          className="text-[10px] truncate"
+                          style={{
+                            color: active
+                              ? currentTheme.accentTextHex
+                              : textMuted,
+                            opacity: active ? 0.9 : 1,
+                          }}
+                        >
+                          {opt.sublabel}
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
+              {/* Model & BPM Controls */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label
@@ -485,17 +849,13 @@ export function MusicStudioModal({
                     className="block text-xs font-medium mb-1"
                     style={{ color: textMuted }}
                   >
-                    Lyria 模型版本
+                    Lyria 模型版本（随长度自动匹配）
                   </label>
                   <select
                     id="lyria-model"
                     value={lyriaModel}
                     onChange={(e) =>
-                      setLyriaModel(
-                        e.target.value as
-                          | 'lyria-3-clip-preview'
-                          | 'lyria-3-pro-preview',
-                      )
+                      setLyriaModel(e.target.value as LyriaModelId)
                     }
                     className="w-full min-h-[42px] rounded-xl border px-3 text-xs sm:text-sm"
                     style={{
@@ -505,10 +865,10 @@ export function MusicStudioModal({
                     }}
                   >
                     <option value="lyria-3-clip-preview">
-                      Lyria Clip (lyria-3-clip-preview · 30秒)
+                      Lyria Clip (lyria-3-clip-preview · 15–30秒)
                     </option>
                     <option value="lyria-3-pro-preview">
-                      Lyria Pro (lyria-3-pro-preview · 完整曲目)
+                      Lyria Pro (lyria-3-pro-preview · 60–120秒)
                     </option>
                   </select>
                 </div>
@@ -538,27 +898,50 @@ export function MusicStudioModal({
                 </div>
               </div>
 
-              <button
-                type="submit"
-                disabled={lyriaLoading}
-                className="w-full min-h-[46px] rounded-xl font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-                style={{
-                  backgroundColor: currentTheme.accentHex,
-                  color: currentTheme.accentTextHex,
-                }}
-              >
-                {lyriaLoading ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>正在调用 Google Lyria 生成音乐…</span>
-                  </>
-                ) : (
-                  <>
-                    <Sparkles className="w-4 h-4" />
-                    <span>调用 Lyria 生成音乐并自动编谱</span>
-                  </>
-                )}
-              </button>
+              {/* Action Buttons: Generate Current Prompt vs One-Click Random AI Music */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="submit"
+                  data-testid="lyria-generate-btn"
+                  disabled={lyriaLoading}
+                  className="min-h-[46px] px-3 rounded-xl font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                  style={{
+                    backgroundColor: currentTheme.accentHex,
+                    color: currentTheme.accentTextHex,
+                  }}
+                >
+                  {lyriaLoading ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                      <span className="truncate">{lyriaStatusText || '正在生成…'}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="w-4 h-4 shrink-0" />
+                      <span>生成 {lyriaDurationSec}s AI 音乐并编谱</span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="lyria-random-generate-btn"
+                  disabled={lyriaLoading}
+                  onClick={() => void handleRandomGenerateNow()}
+                  className="min-h-[46px] px-3 rounded-xl border font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                  style={{
+                    backgroundColor: innerBg,
+                    borderColor: currentTheme.accentHex,
+                    color: textMain,
+                  }}
+                >
+                  <Dices
+                    className="w-4 h-4 shrink-0"
+                    style={{ color: currentTheme.accentHex }}
+                  />
+                  <span>随机 AI 音乐一键生成</span>
+                </button>
+              </div>
             </form>
           )}
 

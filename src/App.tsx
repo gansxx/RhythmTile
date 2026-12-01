@@ -94,7 +94,11 @@ export default function App() {
   // Modal states
   const [studioOpen, setStudioOpen] = useState<boolean>(false);
   const [studioTab, setStudioTab] = useState<'upload' | 'lyria'>('upload');
+  const [studioOpenKeySettings, setStudioOpenKeySettings] = useState<boolean>(false);
   const [historyOpen, setHistoryOpen] = useState<boolean>(false);
+
+  // Ephemeral in-memory API key (NEVER persisted to localStorage, sessionStorage, or IndexedDB)
+  const [sessionApiKey, setSessionApiKey] = useState<string>('');
 
   // Discrete HUD snapshot (updated only on lives / combo / module / run-end transitions)
   const [hudSnapshot, setHudSnapshot] = useState<RunStatsSnapshot>(() =>
@@ -536,11 +540,13 @@ export default function App() {
           onChangePlayMode={setPlayMode}
           onChangeThemeOverride={handleChangeThemeOverride}
           onStartGame={() => launchStage(selectedStage)}
-          onOpenMusicStudio={(tab = 'upload') => {
+          onOpenMusicStudio={(tab = 'upload', showKey = false) => {
             setStudioTab(tab);
+            setStudioOpenKeySettings(showKey);
             setStudioOpen(true);
           }}
           onOpenScoreHistory={() => setHistoryOpen(true)}
+          hasSessionApiKey={sessionApiKey.trim().length > 0}
         />
       )}
 
@@ -578,8 +584,11 @@ export default function App() {
       <MusicStudioModal
         open={studioOpen}
         initialTab={studioTab}
+        initialShowKeySettings={studioOpenKeySettings}
         activeTheme={activeTheme}
         defaultRatioScale={ratioScale}
+        sessionApiKey={sessionApiKey}
+        onChangeSessionApiKey={setSessionApiKey}
         onClose={() => setStudioOpen(false)}
         onAdoptAndPlay={handleAdoptCustomTrack}
       />

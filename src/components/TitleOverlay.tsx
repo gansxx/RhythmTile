@@ -2,6 +2,7 @@ import {
   Infinity as InfinityIcon,
   Music2,
   Play,
+  Settings,
   Shuffle,
   SlidersHorizontal,
   Sparkles,
@@ -28,8 +29,9 @@ interface TitleOverlayProps {
   onChangePlayMode: (mode: PlayMode) => void;
   onChangeThemeOverride: (themeId: ThemeId) => void;
   onStartGame: () => void;
-  onOpenMusicStudio: (initialTab?: 'upload' | 'lyria') => void;
+  onOpenMusicStudio: (initialTab?: 'upload' | 'lyria', showKeySettings?: boolean) => void;
   onOpenScoreHistory: () => void;
+  hasSessionApiKey?: boolean;
 }
 
 const RATIO_PRESETS: Array<{ value: RatioScalePreset; label: string }> = [
@@ -56,6 +58,7 @@ export function TitleOverlay({
   onStartGame,
   onOpenMusicStudio,
   onOpenScoreHistory,
+  hasSessionApiKey = false,
 }: TitleOverlayProps) {
   const selectedStage =
     stages.find((s) => s.id === selectedStageId) ?? stages[0];
@@ -117,6 +120,22 @@ export function TitleOverlay({
             <Shuffle className="w-4 h-4 shrink-0" />
             <span className="hidden sm:inline">随机换3首关卡</span>
             <span className="sm:hidden">换曲</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="open-ai-settings"
+            aria-label="AI 临时密钥设置"
+            title="设置临时 Gemini API Key（不留存本地）"
+            onClick={() => onOpenMusicStudio('lyria', true)}
+            className="w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 transition-transform active:scale-95 cursor-pointer"
+            style={{
+              backgroundColor: panelBg,
+              borderColor: hasSessionApiKey ? activeTheme.accentHex : borderCol,
+              color: hasSessionApiKey ? activeTheme.accentHex : textMain,
+            }}
+          >
+            <Settings className="w-4 h-4" />
           </button>
         </div>
       </div>

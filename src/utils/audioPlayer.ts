@@ -1,4 +1,4 @@
-import { getBlueprintById, synthesizeTrackPcm } from '../game/synthLibrary';
+import { encodeWavBuffer, getBlueprintById, synthesizeTrackPcm } from '../game/synthLibrary';
 
 export interface StartTrackOptions {
   loop?: boolean;
@@ -113,7 +113,10 @@ export class RhythmAudioPlayer {
     };
   }
 
-  public async decodeDataUrl(dataUrl: string): Promise<{
+  public async decodeDataUrl(
+    dataUrl: string,
+    maxDurationSec?: number,
+  ): Promise<{
     audioBuffer: AudioBuffer;
     monoPcm: Float32Array;
     sampleRate: number;
@@ -125,10 +128,80 @@ export class RhythmAudioPlayer {
     const mimeMatch = /^data:([^;]+);/i.exec(dataUrl);
     const mimeType = mimeMatch?.[1] ?? 'audio/mpeg';
     const decoded = await this.decodeArrayBuffer(ab);
+
+    if (
+      typeof maxDurationSec === 'number' &&
+      maxDurationSec >= 10 &&
+      decoded.audioBuffer.duration > maxDurationSec + 1.5
+    ) {
+      return this.trimDecodedAudio(decoded.audioBuffer, maxDurationSec);
+    }
+
     return {
       ...decoded,
       rawBytes: ab,
       mimeType,
+    };
+  }
+
+  /**
+   * Trims an AudioBuffer to targetDurationSec with a smooth 0.65s cosine fade-out
+   * and encodes compact mono WAV bytes so offline storage and beat analysis match.
+   */
+  public trimDecodedAudio(
+    sourceBuffer: AudioBuffer,
+    targetDurationSec: number,
+  ): {
+    audioBuffer: AudioBuffer;
+    monoPcm: Float32Array;
+    sampleRate: number;
+    rawBytes: ArrayBuffer;
+    mimeType: string;
+  } {
+    const ctx = this.ensureContext();
+    const sr = sourceBuffer.sampleRate;
+    const targetFrames = Math.max(
+      1,
+      Math.min(sourceBuffer.length, Math.floor(targetDurationSec * sr)),
+    );
+    const fadeFrames = Math.min(Math.floor(sr * 0.65), Math.floor(targetFrames * 0.25));
+    const fadeStart = targetFrames - fadeFrames;
+
+    const channels = sourceBuffer.numberOfChannels;
+    const trimmed = ctx.createBuffer(channels, targetFrames, sr);
+    const monoPcm = new Float32Array(targetFrames);
+
+    for (let ch = 0; ch < channels; ch++) {
+      const src = sourceBuffer.getChannelData(ch);
+      const dst = trimmed.getChannelData(ch);
+      for (let i = 0; i < targetFrames; i++) {
+        let sample = src[i];
+        if (i >= fadeStart && fadeFrames > 0) {
+          const progress = (i - fadeStart) / fadeFrames;
+          sample *= 0.5 * (1 + Math.cos(Math.PI * progress));
+        }
+        dst[i] = sample;
+        monoPcm[i] += sample / channels;
+      }
+    }
+
+    // Downsample to 22050Hz mono WAV for compact IndexedDB offline persistence
+    const persistRate = Math.min(22050, sr);
+    const ratio = sr / persistRate;
+    const persistLen = Math.max(1, Math.floor(targetFrames / ratio));
+    const persistPcm = new Float32Array(persistLen);
+    for (let i = 0; i < persistLen; i++) {
+      persistPcm[i] = monoPcm[Math.min(targetFrames - 1, Math.floor(i * ratio))];
+    }
+    const wavBytes = encodeWavBuffer(persistPcm, persistRate);
+    const rawBytes = new Uint8Array(wavBytes).buffer;
+
+    return {
+      audioBuffer: trimmed,
+      monoPcm,
+      sampleRate: sr,
+      rawBytes,
+      mimeType: 'audio/wav',
     };
   }
 

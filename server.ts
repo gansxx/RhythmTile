@@ -17,12 +17,39 @@ const ALLOWED_LYRIA_MODELS = new Set([
   'lyria-3-pro-preview',
 ]);
 
-function getGeminiApiKey(): string | null {
-  const key = process.env.GEMINI_API_KEY?.trim();
-  if (!key || key === 'MY_GEMINI_API_KEY') {
-    return null;
+function isPlaceholderKey(val: string | undefined): boolean {
+  if (!val) return true;
+  const trimmed = val.trim();
+  return !trimmed || trimmed === 'MY_GEMINI_API_KEY';
+}
+
+function getServerGeminiApiKey(): { key: string | null; envName: string | null } {
+  const candidates: Array<[string, string | undefined]> = [
+    ['g_api_key', process.env.g_api_key],
+    ['G_API_KEY', process.env.G_API_KEY],
+    ['GEMINI_API_KEY', process.env.GEMINI_API_KEY],
+  ];
+  for (const [envName, raw] of candidates) {
+    if (!isPlaceholderKey(raw)) {
+      return { key: raw!.trim(), envName };
+    }
   }
-  return key;
+  return { key: null, envName: null };
+}
+
+function resolveRequestApiKey(req: Request): {
+  key: string | null;
+  source: 'user-header' | 'env' | 'none';
+} {
+  const rawHeader = req.header('x-user-gemini-key');
+  if (typeof rawHeader === 'string' && !isPlaceholderKey(rawHeader)) {
+    return { key: rawHeader.trim(), source: 'user-header' };
+  }
+  const envResult = getServerGeminiApiKey();
+  if (envResult.key) {
+    return { key: envResult.key, source: 'env' };
+  }
+  return { key: null, source: 'none' };
 }
 
 function createLyriaClient(apiKey: string): GoogleGenAI {
@@ -41,9 +68,12 @@ async function startServer() {
   app.use(express.json({ limit: '10mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
+    const envInfo = getServerGeminiApiKey();
     res.json({
       ok: true,
-      lyriaConfigured: Boolean(getGeminiApiKey()),
+      lyriaConfigured: Boolean(envInfo.key),
+      envKeyConfigured: Boolean(envInfo.key),
+      envKeyName: envInfo.envName,
       supportedModels: Array.from(ALLOWED_LYRIA_MODELS),
     });
   });
@@ -54,27 +84,36 @@ async function startServer() {
       model?: string;
       styleHint?: string;
       bpmHint?: number;
+      durationSec?: number;
+      titleHint?: string;
     };
 
     const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
     if (!prompt) {
       res.status(400).json({
-        error: '请输入音乐创作提示词（例如曲风、乐器与情绪）。',
+        error: '请输入音乐创作提示词，或点击“随机 AI 音乐一键生成”。',
         code: 'INVALID_PROMPT',
       });
       return;
     }
 
+    const durationSec =
+      typeof body?.durationSec === 'number' && Number.isFinite(body.durationSec)
+        ? Math.max(15, Math.min(120, Math.round(body.durationSec)))
+        : 30;
+
+    const defaultModelForDuration =
+      durationSec > 30 ? 'lyria-3-pro-preview' : 'lyria-3-clip-preview';
     const requestedModel =
       typeof body?.model === 'string' && ALLOWED_LYRIA_MODELS.has(body.model)
         ? body.model
-        : 'lyria-3-clip-preview';
+        : defaultModelForDuration;
 
-    const apiKey = getGeminiApiKey();
+    const { key: apiKey, source: keySource } = resolveRequestApiKey(req);
     if (!apiKey) {
       res.status(503).json({
         error:
-          'Google Lyria 接口需要付费 GEMINI_API_KEY。请在 AI Studio 的 Settings > Secrets 面板配置支持 Lyria 的付费密钥后重试；目前您可直接使用本地音乐导入或内置关卡游玩。',
+          '未检测到可用的 Gemini API Key。请在环境 Secrets 中配置 g_api_key / GEMINI_API_KEY，或在“临时 API Key 设置”中传入您的密钥（仅当前会话有效，不留存）。',
         code: 'API_KEY_MISSING',
         model: requestedModel,
       });
@@ -89,8 +128,9 @@ async function startServer() {
       typeof body?.bpmHint === 'number' && body.bpmHint >= 70 && body.bpmHint <= 180
         ? `Target tempo around ${Math.round(body.bpmHint)} BPM with clear rhythmic accents suitable for a piano tiles rhythm game. `
         : 'Include clear rhythmic phrasing and melodic dynamics suitable for a rhythm game. ';
+    const durationLine = `Target track length: approximately ${durationSec} seconds with a clear intro, rhythmic progression, and natural ending around ${durationSec} seconds. `;
 
-    const fullPrompt = `${styleLine}${bpmLine}${prompt}`;
+    const fullPrompt = `${durationLine}${styleLine}${bpmLine}${prompt}`;
 
     try {
       const ai = createLyriaClient(apiKey);
@@ -121,7 +161,7 @@ async function startServer() {
 
       if (audioChunks.length === 0) {
         res.status(502).json({
-          error: 'Lyria 未返回有效音频流，请尝试更换提示词后重试。',
+          error: 'Lyria 未返回有效音频流，请尝试更换提示词或缩短时长后重试。',
           code: 'EMPTY_AUDIO_STREAM',
           model: requestedModel,
         });
@@ -134,6 +174,9 @@ async function startServer() {
         mimeType,
         lyrics: lyrics.trim(),
         model: requestedModel,
+        durationSec,
+        titleHint: typeof body?.titleHint === 'string' ? body.titleHint.trim() : undefined,
+        keySource,
         prompt,
       });
     } catch (err: unknown) {
@@ -144,7 +187,9 @@ async function startServer() {
       if (status === 403 || status === 400 || message.includes('API_KEY_INVALID')) {
         res.status(status).json({
           error:
-            '当前 GEMINI_API_KEY 无权访问 Lyria 或密钥无效，请在 Settings > Secrets 中检查付费密钥配置。',
+            keySource === 'user-header'
+              ? '您传入的临时 API Key 无效或无权访问 Lyria 模型，请检查密钥是否正确并已开通付费层级。'
+              : '服务端环境变量密钥无效或无权访问 Lyria 模型，请检查 Settings > Secrets 中的 g_api_key 配置。',
           code: 'API_KEY_INVALID',
           details: message,
         });
@@ -154,7 +199,7 @@ async function startServer() {
       if (status === 429 || message.includes('RESOURCE_EXHAUSTED')) {
         res.status(429).json({
           error:
-            'Lyria 模型配额已耗尽或当前密钥未开通付费层级，请在 Settings > Secrets 中切换付费 API Key。',
+            'Lyria 模型配额已耗尽或当前密钥未开通付费层级，请检查密钥配额或切换付费 API Key。',
           code: 'RESOURCE_EXHAUSTED',
           details: message,
         });

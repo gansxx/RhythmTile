@@ -322,3 +322,36 @@ test('Test 5: Expanded 8 visual themes are all defined with valid palettes and a
     `Expected acoustic classifier to reach all 8 themes, got ${uniqueClassified.size}`,
   );
 });
+
+test('Test 6: AI prompt library provides >= 10 categorized templates, duration-to-model mapping, and diverse random music ideas', async () => {
+  const {
+    AI_DURATION_OPTIONS,
+    AI_PROMPT_TEMPLATES,
+    generateRandomAiMusicIdea,
+    resolveLyriaModelForDuration,
+  } = await import('./aiPromptLibrary');
+
+  assert.ok(
+    AI_PROMPT_TEMPLATES.length >= 10,
+    `Expected >= 10 prompt templates, got ${AI_PROMPT_TEMPLATES.length}`,
+  );
+  const categories = new Set(AI_PROMPT_TEMPLATES.map((t) => t.category));
+  assert.equal(categories.size, 4, 'Templates should span all 4 musical categories');
+
+  assert.deepEqual(
+    AI_DURATION_OPTIONS.map((o) => o.seconds),
+    [15, 30, 60, 90, 120],
+  );
+  assert.equal(resolveLyriaModelForDuration(15), 'lyria-3-clip-preview');
+  assert.equal(resolveLyriaModelForDuration(30), 'lyria-3-clip-preview');
+  assert.equal(resolveLyriaModelForDuration(60), 'lyria-3-pro-preview');
+  assert.equal(resolveLyriaModelForDuration(120), 'lyria-3-pro-preview');
+
+  const first = generateRandomAiMusicIdea();
+  assert.ok(first.title.length >= 3);
+  assert.ok(first.prompt.includes('BPM'));
+  assert.ok(first.bpmHint >= 90 && first.bpmHint <= 165);
+
+  const second = generateRandomAiMusicIdea(first.title);
+  assert.notEqual(second.title, first.title, 'Consecutive random ideas should vary');
+});
