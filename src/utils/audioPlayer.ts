@@ -113,6 +113,35 @@ export class RhythmAudioPlayer {
     };
   }
 
+  public async decodeAudioBytes(
+    arrayBuffer: ArrayBuffer,
+    mimeType = 'audio/mpeg',
+    maxDurationSec?: number,
+  ): Promise<{
+    audioBuffer: AudioBuffer;
+    monoPcm: Float32Array;
+    sampleRate: number;
+    rawBytes: ArrayBuffer;
+    mimeType: string;
+  }> {
+    const safeBytes = arrayBuffer.slice(0);
+    const decoded = await this.decodeArrayBuffer(safeBytes);
+
+    if (
+      typeof maxDurationSec === 'number' &&
+      maxDurationSec >= 10 &&
+      decoded.audioBuffer.duration > maxDurationSec + 1.5
+    ) {
+      return this.trimDecodedAudio(decoded.audioBuffer, maxDurationSec);
+    }
+
+    return {
+      ...decoded,
+      rawBytes: safeBytes,
+      mimeType,
+    };
+  }
+
   public async decodeDataUrl(
     dataUrl: string,
     maxDurationSec?: number,
@@ -127,21 +156,7 @@ export class RhythmAudioPlayer {
     const ab = await res.arrayBuffer();
     const mimeMatch = /^data:([^;]+);/i.exec(dataUrl);
     const mimeType = mimeMatch?.[1] ?? 'audio/mpeg';
-    const decoded = await this.decodeArrayBuffer(ab);
-
-    if (
-      typeof maxDurationSec === 'number' &&
-      maxDurationSec >= 10 &&
-      decoded.audioBuffer.duration > maxDurationSec + 1.5
-    ) {
-      return this.trimDecodedAudio(decoded.audioBuffer, maxDurationSec);
-    }
-
-    return {
-      ...decoded,
-      rawBytes: ab,
-      mimeType,
-    };
+    return this.decodeAudioBytes(ab, mimeType, maxDurationSec);
   }
 
   /**

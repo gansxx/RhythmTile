@@ -355,3 +355,158 @@ test('Test 6: AI prompt library provides >= 10 categorized templates, duration-t
   const second = generateRandomAiMusicIdea(first.title);
   assert.notEqual(second.title, first.title, 'Consecutive random ideas should vary');
 });
+
+test('Test 7: Android native bridge routes Lyria + Keystore cleanly and Web JSON parser guards empty 404 bodies', async () => {
+  const {
+    clearAndroidApiKey,
+    getAndroidKeyStatus,
+    parseJsonResponseSafely,
+    requestLyriaMusic,
+    saveAndroidApiKey,
+  } = await import('../utils/androidBridge');
+
+  // 1. Safe JSON parser must never throw on empty 404 (Android WebViewAssetLoader bug) or HTML fallback
+  const emptyResult = await parseJsonResponseSafely({ text: async () => '' });
+  assert.equal(emptyResult.ok, false);
+  if (!emptyResult.ok) assert.equal(emptyResult.reason, 'empty');
+
+  const htmlResult = await parseJsonResponseSafely({
+    text: async () => '<!doctype html><html></html>',
+  });
+  assert.equal(htmlResult.ok, false);
+  if (!htmlResult.ok) assert.equal(htmlResult.reason, 'html');
+
+  const validResult = await parseJsonResponseSafely<{ ok: boolean }>({
+    text: async () => '{"ok":true}',
+  });
+  assert.equal(validResult.ok, true);
+  if (validResult.ok) assert.equal(validResult.data.ok, true);
+
+  // 2. Simulated Android Native Bridge (Android Keystore + /__native_audio/ binary fetch)
+  const globalAny = globalThis as unknown as {
+    window?: Record<string, unknown>;
+    fetch?: typeof fetch;
+  };
+  const prevWindow = globalAny.window;
+  const prevFetch = globalAny.fetch;
+
+  let storedNativeKey = '';
+  const fakeWindow: Record<string, unknown> = {};
+  fakeWindow.RhythmAndroidBridge = {
+    isNativeAndroid: () => true,
+    getKeyStatus: () =>
+      JSON.stringify({
+        available: true,
+        hasSavedKey: storedNativeKey.length > 0,
+        maskedKey: storedNativeKey ? 'AIza••••••9999' : '',
+        backend: 'Android Keystore (AES-256-GCM)',
+      }),
+    saveApiKey: (raw: string) => {
+      storedNativeKey = raw.trim();
+      return JSON.stringify({
+        ok: true,
+        hasSavedKey: storedNativeKey.length > 0,
+        maskedKey: storedNativeKey ? 'AIza••••••9999' : '',
+        backend: 'Android Keystore (AES-256-GCM)',
+      });
+    },
+    clearApiKey: () => {
+      storedNativeKey = '';
+      return JSON.stringify({
+        ok: true,
+        hasSavedKey: false,
+        maskedKey: '',
+        backend: 'Android Keystore (AES-256-GCM)',
+      });
+    },
+    generateLyriaMusic: (requestId: string, requestJson: string) => {
+      const parsedReq = JSON.parse(requestJson) as { model?: string; durationSec?: number };
+      const cb = fakeWindow.__rhythmAndroidLyriaCallback as (
+        id: string,
+        payload: string,
+      ) => void;
+      queueMicrotask(() => {
+        cb(
+          requestId,
+          JSON.stringify({
+            ok: true,
+            audioUrl: 'https://appassets.androidplatform.net/__native_audio/test-token',
+            mimeType: 'audio/wav',
+            lyrics: 'Android native track',
+            model: parsedReq.model ?? 'lyria-3-clip-preview',
+            durationSec: parsedReq.durationSec ?? 15,
+            keySaved: true,
+            maskedKey: 'AIza••••••9999',
+          }),
+        );
+      });
+    },
+  };
+
+  try {
+    globalAny.window = fakeWindow;
+    globalAny.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/__native_audio/test-token')) {
+        const bytes = new Uint8Array([0x52, 0x49, 0x46, 0x46]).buffer;
+        return {
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => bytes,
+        } as Response;
+      }
+      return {
+        ok: false,
+        status: 404,
+        text: async () => '',
+      } as Response;
+    }) as typeof fetch;
+
+    assert.equal(getAndroidKeyStatus().available, true);
+    assert.equal(getAndroidKeyStatus().hasSavedKey, false);
+
+    const saved = saveAndroidApiKey('AIzaTestSecretKey9999');
+    assert.equal(saved.ok, true);
+    assert.equal(saved.status.hasSavedKey, true);
+    assert.equal(saved.status.maskedKey, 'AIza••••••9999');
+
+    const nativeResp = await requestLyriaMusic({
+      prompt: 'Instrumental piano test',
+      model: 'lyria-3-clip-preview',
+      bpmHint: 120,
+      durationSec: 15,
+    });
+    assert.equal(nativeResp.kind, 'bytes');
+    if (nativeResp.kind === 'bytes') {
+      assert.equal(nativeResp.audioBytes.byteLength, 4);
+      assert.equal(nativeResp.mimeType, 'audio/wav');
+      assert.equal(nativeResp.lyrics, 'Android native track');
+    }
+
+    const cleared = clearAndroidApiKey();
+    assert.equal(cleared.ok, true);
+    assert.equal(cleared.status.hasSavedKey, false);
+
+    // 3. Without native bridge, an empty 404 from /api/lyria/generate produces a clear actionable error (never Unexpected end of JSON input)
+    delete fakeWindow.RhythmAndroidBridge;
+    await assert.rejects(
+      () =>
+        requestLyriaMusic({
+          prompt: 'Instrumental test',
+          model: 'lyria-3-clip-preview',
+          bpmHint: 120,
+          durationSec: 15,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.ok(err.message.includes('HTTP 404'));
+        assert.ok(!err.message.includes('Unexpected end of JSON'));
+        return true;
+      },
+    );
+  } finally {
+    globalAny.window = prevWindow;
+    globalAny.fetch = prevFetch;
+  }
+});
+

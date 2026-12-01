@@ -3,6 +3,9 @@ package com.rhythmtiles.app
 import android.annotation.SuppressLint
 import android.net.Uri
 import android.os.Bundle
+import android.webkit.JavascriptInterface
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -14,12 +17,15 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewClientCompat
-import android.webkit.ValueCallback
-import android.webkit.WebChromeClient
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.nio.charset.StandardCharsets
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
+    private lateinit var secureKeyStore: SecureKeyStore
+    private lateinit var nativeLyriaService: NativeLyriaService
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
 
     private val audioFilePicker =
@@ -34,6 +40,9 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        secureKeyStore = SecureKeyStore(applicationContext)
+        nativeLyriaService = NativeLyriaService(secureKeyStore)
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val insetsController = WindowInsetsControllerCompat(window, window.decorView)
@@ -52,12 +61,67 @@ class MainActivity : AppCompatActivity() {
             settings.cacheMode = WebSettings.LOAD_DEFAULT
             settings.allowFileAccess = true
 
+            addJavascriptInterface(AndroidBridge(), "RhythmAndroidBridge")
+
             webViewClient = object : WebViewClientCompat() {
                 override fun shouldInterceptRequest(
                     view: WebView,
                     request: WebResourceRequest
                 ): WebResourceResponse? {
-                    return assetLoader.shouldInterceptRequest(request.url)
+                    val url = request.url
+                    if (url.host == "appassets.androidplatform.net") {
+                        val path = url.path.orEmpty()
+
+                        if (path.startsWith("/__native_audio/")) {
+                            val token = path.removePrefix("/__native_audio/").trim()
+                            val cached = nativeLyriaService.getCachedAudio(token)
+                            if (cached != null) {
+                                return WebResourceResponse(
+                                    cached.mimeType,
+                                    null,
+                                    200,
+                                    "OK",
+                                    mapOf(
+                                        "Cache-Control" to "no-store",
+                                        "Content-Length" to cached.bytes.size.toString()
+                                    ),
+                                    ByteArrayInputStream(cached.bytes)
+                                )
+                            }
+                            return jsonWebResponse(
+                                404,
+                                "Not Found",
+                                JSONObject().put("error", "音频缓存已过期，请重新生成。")
+                            )
+                        }
+
+                        if (path == "/api/health") {
+                            return jsonWebResponse(
+                                200,
+                                "OK",
+                                JSONObject()
+                                    .put("ok", true)
+                                    .put("platform", "android-native")
+                                    .put("androidBridge", true)
+                                    .put("lyriaConfigured", secureKeyStore.hasApiKey())
+                                    .put("envKeyConfigured", false)
+                                    .put("envKeyName", JSONObject.NULL)
+                            )
+                        }
+
+                        if (path.startsWith("/api/")) {
+                            return jsonWebResponse(
+                                404,
+                                "Not Found",
+                                JSONObject().put(
+                                    "error",
+                                    "Android 客户端请通过原生安全通道调用 Lyria AI 作曲服务。"
+                                )
+                            )
+                        }
+                    }
+
+                    return assetLoader.shouldInterceptRequest(url)
                 }
             }
 
@@ -79,10 +143,100 @@ class MainActivity : AppCompatActivity() {
         webView.loadUrl("https://appassets.androidplatform.net/index.html")
     }
 
+    override fun onPause() {
+        webView.onPause()
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        webView.onResume()
+    }
+
     override fun onDestroy() {
         filePathCallback?.onReceiveValue(null)
         filePathCallback = null
+        nativeLyriaService.shutdown()
+        webView.removeJavascriptInterface("RhythmAndroidBridge")
         webView.destroy()
         super.onDestroy()
+    }
+
+    private fun jsonWebResponse(
+        statusCode: Int,
+        reasonPhrase: String,
+        body: JSONObject
+    ): WebResourceResponse {
+        val bytes = body.toString().toByteArray(StandardCharsets.UTF_8)
+        return WebResourceResponse(
+            "application/json",
+            "UTF-8",
+            statusCode,
+            reasonPhrase,
+            mapOf(
+                "Cache-Control" to "no-store",
+                "Content-Length" to bytes.size.toString()
+            ),
+            ByteArrayInputStream(bytes)
+        )
+    }
+
+    private inner class AndroidBridge {
+        private val safeRequestIdRegex = Regex("^[A-Za-z0-9_-]{1,64}$")
+
+        @JavascriptInterface
+        fun isNativeAndroid(): Boolean = true
+
+        @JavascriptInterface
+        fun getKeyStatus(): String {
+            val stored = secureKeyStore.hasApiKey()
+            return JSONObject()
+                .put("available", true)
+                .put("hasSavedKey", stored)
+                .put("maskedKey", if (stored) secureKeyStore.getMaskedApiKey() else "")
+                .put("backend", SecureKeyStore.BACKEND_LABEL)
+                .toString()
+        }
+
+        @JavascriptInterface
+        fun saveApiKey(rawKey: String?): String {
+            val saved = secureKeyStore.saveApiKey(rawKey.orEmpty())
+            val hasKey = secureKeyStore.hasApiKey()
+            return JSONObject()
+                .put("ok", saved)
+                .put("hasSavedKey", hasKey)
+                .put("maskedKey", if (hasKey) secureKeyStore.getMaskedApiKey() else "")
+                .put("backend", SecureKeyStore.BACKEND_LABEL)
+                .toString()
+        }
+
+        @JavascriptInterface
+        fun clearApiKey(): String {
+            val cleared = secureKeyStore.clearApiKey()
+            return JSONObject()
+                .put("ok", cleared)
+                .put("hasSavedKey", false)
+                .put("maskedKey", "")
+                .put("backend", SecureKeyStore.BACKEND_LABEL)
+                .toString()
+        }
+
+        @JavascriptInterface
+        fun generateLyriaMusic(requestId: String?, requestJson: String?) {
+            val safeId = requestId?.trim().orEmpty()
+            if (!safeRequestIdRegex.matches(safeId)) return
+
+            nativeLyriaService.generateAsync(requestJson.orEmpty()) { resultJson ->
+                val quotedId = JSONObject.quote(safeId)
+                val quotedPayload = JSONObject.quote(resultJson.toString())
+                val script =
+                    "window.__rhythmAndroidLyriaCallback && window.__rhythmAndroidLyriaCallback($quotedId, $quotedPayload);"
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        webView.evaluateJavascript(script, null)
+                    }
+                }
+            }
+        }
     }
 }

@@ -25,6 +25,8 @@ import type {
   ThemeId,
 } from './game/types';
 import { audioPlayer } from './utils/audioPlayer';
+import { getAndroidKeyStatus } from './utils/androidBridge';
+import type { AndroidKeyStatus } from './utils/androidBridge';
 import {
   appendScoreRecord,
   clearScoreRecords,
@@ -97,8 +99,12 @@ export default function App() {
   const [studioOpenKeySettings, setStudioOpenKeySettings] = useState<boolean>(false);
   const [historyOpen, setHistoryOpen] = useState<boolean>(false);
 
-  // Ephemeral in-memory API key (NEVER persisted to localStorage, sessionStorage, or IndexedDB)
+  // Ephemeral in-memory API key on Web (NEVER persisted to localStorage, sessionStorage, or IndexedDB)
   const [sessionApiKey, setSessionApiKey] = useState<string>('');
+  // Android hardware Keystore status (populated only inside Android APK WebView)
+  const [androidKeyStatus, setAndroidKeyStatus] = useState<AndroidKeyStatus>(() =>
+    getAndroidKeyStatus(),
+  );
 
   // Discrete HUD snapshot (updated only on lives / combo / module / run-end transitions)
   const [hudSnapshot, setHudSnapshot] = useState<RunStatsSnapshot>(() =>
@@ -546,7 +552,10 @@ export default function App() {
             setStudioOpen(true);
           }}
           onOpenScoreHistory={() => setHistoryOpen(true)}
-          hasSessionApiKey={sessionApiKey.trim().length > 0}
+          hasSessionApiKey={
+            sessionApiKey.trim().length > 0 || androidKeyStatus.hasSavedKey
+          }
+          isAndroidNative={androidKeyStatus.available}
         />
       )}
 
@@ -589,6 +598,8 @@ export default function App() {
         defaultRatioScale={ratioScale}
         sessionApiKey={sessionApiKey}
         onChangeSessionApiKey={setSessionApiKey}
+        androidKeyStatus={androidKeyStatus}
+        onChangeAndroidKeyStatus={setAndroidKeyStatus}
         onClose={() => setStudioOpen(false)}
         onAdoptAndPlay={handleAdoptCustomTrack}
       />

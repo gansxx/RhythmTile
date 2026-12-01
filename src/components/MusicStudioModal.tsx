@@ -1,17 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  CheckCircle2,
   Clock,
   Dices,
   Eye,
   EyeOff,
   KeyRound,
   Loader2,
+  Lock,
   Music,
   Play,
   ShieldCheck,
   Shuffle,
   Sparkles,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -40,6 +43,17 @@ import type {
   ThemeId,
 } from '../game/types';
 import { audioPlayer } from '../utils/audioPlayer';
+import {
+  clearAndroidApiKey,
+  fetchBackendHealth,
+  getAndroidKeyStatus,
+  requestLyriaMusic,
+  saveAndroidApiKey,
+} from '../utils/androidBridge';
+import type {
+  AndroidKeyStatus,
+  ServerHealthStatus,
+} from '../utils/androidBridge';
 
 interface AnalyzedCustomTrack {
   title: string;
@@ -62,6 +76,8 @@ interface MusicStudioModalProps {
   defaultRatioScale: RatioScalePreset;
   sessionApiKey: string;
   onChangeSessionApiKey: (nextKey: string) => void;
+  androidKeyStatus: AndroidKeyStatus;
+  onChangeAndroidKeyStatus: (nextStatus: AndroidKeyStatus) => void;
   onClose: () => void;
   onAdoptAndPlay: (
     stage: StageConfig,
@@ -69,11 +85,6 @@ interface MusicStudioModalProps {
     audioBytes: ArrayBuffer,
     mimeType: string,
   ) => void;
-}
-
-interface ServerHealthStatus {
-  envKeyConfigured: boolean;
-  envKeyName: string | null;
 }
 
 const RATIO_ORDER: BeatRatioKey[] = ['1/4', '1/3', '1/2', '2/3', '1', '3/2', '2'];
@@ -86,6 +97,8 @@ export function MusicStudioModal({
   defaultRatioScale,
   sessionApiKey,
   onChangeSessionApiKey,
+  androidKeyStatus,
+  onChangeAndroidKeyStatus,
   onClose,
   onAdoptAndPlay,
 }: MusicStudioModalProps) {
@@ -95,10 +108,13 @@ export function MusicStudioModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [analyzedTrack, setAnalyzedTrack] = useState<AnalyzedCustomTrack | null>(null);
 
-  // Ephemeral API Key Settings (in-memory only, never stored on disk)
+  // API Key Settings (Web: in-memory only; Android: hardware Keystore AES-256-GCM persistence)
   const [showKeySettings, setShowKeySettings] = useState(initialShowKeySettings);
   const [revealKey, setRevealKey] = useState(false);
+  const [autoSaveAndroidKey, setAutoSaveAndroidKey] = useState(true);
+  const [keyNotice, setKeyNotice] = useState<string | null>(null);
   const [serverHealth, setServerHealth] = useState<ServerHealthStatus>({
+    platform: androidKeyStatus.available ? 'android-native' : 'web-server',
     envKeyConfigured: false,
     envKeyName: null,
   });
@@ -123,26 +139,27 @@ export function MusicStudioModal({
   useEffect(() => {
     if (!open) return;
     setTab(initialTab);
-    setShowKeySettings(initialShowKeySettings);
     setErrorMsg(null);
+    setKeyNotice(null);
+
+    const latestAndroidStatus = getAndroidKeyStatus();
+    onChangeAndroidKeyStatus(latestAndroidStatus);
+    // On Android, expand key settings automatically if no key is saved yet
+    setShowKeySettings(
+      initialShowKeySettings ||
+        (latestAndroidStatus.available && !latestAndroidStatus.hasSavedKey),
+    );
+
     let cancelled = false;
-    void fetch('/api/health')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { envKeyConfigured?: boolean; envKeyName?: string | null } | null) => {
-        if (!cancelled && data) {
-          setServerHealth({
-            envKeyConfigured: Boolean(data.envKeyConfigured),
-            envKeyName: data.envKeyName ?? null,
-          });
-        }
-      })
-      .catch(() => {
-        // Ignore offline/standalone preview fetch failure
-      });
+    void fetchBackendHealth().then((health) => {
+      if (!cancelled) {
+        setServerHealth(health);
+      }
+    });
     return () => {
       cancelled = true;
     };
-  }, [open, initialTab, initialShowKeySettings]);
+  }, [open, initialTab, initialShowKeySettings, onChangeAndroidKeyStatus]);
 
   if (!open) return null;
 
@@ -165,7 +182,37 @@ export function MusicStudioModal({
       ? AI_PROMPT_TEMPLATES
       : AI_PROMPT_TEMPLATES.filter((t) => t.category === templateCategory);
 
+  const isAndroidNative = androidKeyStatus.available;
   const hasUserKey = sessionApiKey.trim().length > 0;
+  const hasSavedAndroidKey = isAndroidNative && androidKeyStatus.hasSavedKey;
+
+  const handleSaveAndroidKey = () => {
+    const trimmed = sessionApiKey.trim();
+    if (!trimmed) {
+      setErrorMsg('请先输入您的 Gemini API Key，再点击加密保存。');
+      return;
+    }
+    const { ok, status } = saveAndroidApiKey(trimmed);
+    onChangeAndroidKeyStatus(status);
+    if (ok && status.hasSavedKey) {
+      // Clear plaintext from React state / DOM immediately after storing in Android Keystore
+      onChangeSessionApiKey('');
+      setRevealKey(false);
+      setErrorMsg(null);
+      setKeyNotice(
+        `已通过 ${status.backend} 加密保存（${status.maskedKey}），下次打开无需重新输入。`,
+      );
+    } else {
+      setErrorMsg('写入 Android 安全模块失败，请重试或检查系统锁屏安全状态。');
+    }
+  };
+
+  const handleClearAndroidKey = () => {
+    const { status } = clearAndroidApiKey();
+    onChangeAndroidKeyStatus(status);
+    onChangeSessionApiKey('');
+    setKeyNotice('已从本机 Android 安全模块中彻底清除已保存的 API Key。');
+  };
 
   const buildAnalyzedTrack = (
     title: string,
@@ -283,45 +330,58 @@ export function MusicStudioModal({
       return;
     }
 
+    if (isAndroidNative && !hasSavedAndroidKey && !sessionApiKey.trim()) {
+      setShowKeySettings(true);
+      setErrorMsg(
+        '尚未在 Android 安全模块中保存 Gemini API Key，请先在上方填入并加密保存。',
+      );
+      return;
+    }
+
     setErrorMsg(null);
+    setKeyNotice(null);
     setLyriaLoading(true);
     setLyriaStatusText(
-      `正在调用 ${params.model === 'lyria-3-pro-preview' ? 'Lyria Pro' : 'Lyria Clip'} 生成 ${params.durationSec} 秒曲目…`,
+      `正在${isAndroidNative ? '通过 Android 原生通道' : ''}调用 ${
+        params.model === 'lyria-3-pro-preview' ? 'Lyria Pro' : 'Lyria Clip'
+      } 生成 ${params.durationSec} 秒曲目…`,
     );
 
     try {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-      };
-      const ephemeralKey = sessionApiKey.trim();
-      if (ephemeralKey) {
-        headers['x-user-gemini-key'] = ephemeralKey;
-      }
-
-      const resp = await fetch('/api/lyria/generate', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          prompt: trimmed,
-          model: params.model,
-          bpmHint: params.bpmHint,
-          durationSec: params.durationSec,
-          titleHint: params.title,
-        }),
+      const typedKey = sessionApiKey.trim();
+      const lyriaResp = await requestLyriaMusic({
+        prompt: trimmed,
+        model: params.model,
+        bpmHint: params.bpmHint,
+        durationSec: params.durationSec,
+        titleHint: params.title,
+        userApiKey: typedKey || undefined,
+        saveToAndroidKeystore: isAndroidNative && autoSaveAndroidKey && typedKey.length > 0,
       });
-      const data = (await resp.json()) as {
-        audioDataUrl?: string;
-        lyrics?: string;
-        error?: string;
-      };
 
-      if (!resp.ok || !data.audioDataUrl) {
-        throw new Error(data.error || `Lyria 请求失败 (${resp.status})`);
+      if (isAndroidNative && typedKey && autoSaveAndroidKey && lyriaResp.kind === 'bytes') {
+        const refreshed = getAndroidKeyStatus();
+        onChangeAndroidKeyStatus(refreshed);
+        if (refreshed.hasSavedKey) {
+          onChangeSessionApiKey('');
+          setKeyNotice(
+            `已自动加密保存至 ${refreshed.backend}（${refreshed.maskedKey}）。`,
+          );
+        }
       }
 
       setLyriaStatusText('音频生成成功，正在解码并提取节拍模块…');
-      const { audioBuffer, monoPcm, sampleRate, rawBytes, mimeType } =
-        await audioPlayer.decodeDataUrl(data.audioDataUrl, params.durationSec);
+      const decoded =
+        lyriaResp.kind === 'bytes'
+          ? await audioPlayer.decodeAudioBytes(
+              lyriaResp.audioBytes,
+              lyriaResp.mimeType,
+              params.durationSec,
+            )
+          : await audioPlayer.decodeDataUrl(
+              lyriaResp.audioDataUrl,
+              params.durationSec,
+            );
 
       const cleanTitle = params.title.trim()
         ? `Lyria · ${params.title.trim()}`
@@ -330,13 +390,13 @@ export function MusicStudioModal({
       const result = buildAnalyzedTrack(
         cleanTitle,
         'lyria',
-        audioBuffer,
-        rawBytes,
-        mimeType,
-        monoPcm,
-        sampleRate,
+        decoded.audioBuffer,
+        decoded.rawBytes,
+        decoded.mimeType,
+        decoded.monoPcm,
+        decoded.sampleRate,
         ratioScale,
-        data.lyrics,
+        lyriaResp.lyrics,
       );
       setAnalyzedTrack(result);
     } catch (err) {
@@ -501,7 +561,7 @@ export function MusicStudioModal({
         </div>
 
         {/* Scrollable Body */}
-        <div className="p-5 overflow-y-auto space-y-4">
+        <div className="p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] overflow-y-auto space-y-4">
           {tab === 'upload' ? (
             <div className="space-y-3">
               <input
@@ -555,30 +615,47 @@ export function MusicStudioModal({
             </div>
           ) : (
             <form onSubmit={handleLyriaGenerate} className="space-y-4">
-              {/* Ephemeral Session API Key Setting (Zero Persistence) */}
+              {/* API Key Settings (Android: Keystore AES-256-GCM persistent; Web: Ephemeral In-Memory) */}
               <div
                 className="rounded-xl border p-3 space-y-2.5"
                 style={{ backgroundColor: innerBg, borderColor: borderCol }}
               >
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
-                    <KeyRound
-                      className="w-4 h-4 shrink-0"
-                      style={{ color: currentTheme.accentHex }}
-                    />
+                    {isAndroidNative ? (
+                      <Lock
+                        className="w-4 h-4 shrink-0"
+                        style={{ color: currentTheme.accentHex }}
+                      />
+                    ) : (
+                      <KeyRound
+                        className="w-4 h-4 shrink-0"
+                        style={{ color: currentTheme.accentHex }}
+                      />
+                    )}
                     <div className="min-w-0">
                       <div
                         className="text-xs font-semibold truncate"
                         style={{ color: textMain }}
                       >
-                        API 密钥设置（临时会话 · 不留存密钥）
+                        {isAndroidNative
+                          ? 'API 密钥设置（Android 安全模块加密保存）'
+                          : 'API 密钥设置（临时会话 · 不留存密钥）'}
                       </div>
-                      <div className="text-[11px] truncate" style={{ color: textMuted }}>
-                        {hasUserKey
-                          ? '当前优先使用您传入的临时密钥（刷新即清除）'
-                          : serverHealth.envKeyConfigured
-                            ? `已就绪 · 使用环境密钥 (${serverHealth.envKeyName ?? 'env'})`
-                            : '未检测到环境密钥，可在此临时传入个人 Gemini API Key'}
+                      <div
+                        className="text-[11px] truncate"
+                        data-testid="api-key-status-text"
+                        style={{ color: textMuted }}
+                      >
+                        {isAndroidNative
+                          ? hasSavedAndroidKey
+                            ? `已通过 ${androidKeyStatus.backend} 加密保存（${androidKeyStatus.maskedKey}），重启无需重输`
+                            : 'Android 端直连 Google Lyria，请在此保存您的 Gemini API Key'
+                          : hasUserKey
+                            ? '当前优先使用您传入的临时密钥（刷新即清除）'
+                            : serverHealth.envKeyConfigured
+                              ? `已就绪 · 使用环境密钥 (${serverHealth.envKeyName ?? 'env'})`
+                              : '未检测到环境密钥，可在此临时传入个人 Gemini API Key'}
                       </div>
                     </div>
                   </div>
@@ -594,18 +671,30 @@ export function MusicStudioModal({
                       color: textMain,
                     }}
                   >
-                    {showKeySettings ? '收起设置' : hasUserKey ? '修改临时密钥' : '传入密钥'}
+                    {showKeySettings
+                      ? '收起设置'
+                      : isAndroidNative
+                        ? hasSavedAndroidKey
+                          ? '管理安全密钥'
+                          : '配置密钥'
+                        : hasUserKey
+                          ? '修改临时密钥'
+                          : '传入密钥'}
                   </button>
                 </div>
 
                 {showKeySettings && (
-                  <div className="pt-2 border-t space-y-2" style={{ borderColor: borderCol }}>
+                  <div className="pt-2 border-t space-y-2.5" style={{ borderColor: borderCol }}>
                     <label
                       htmlFor="ephemeral-api-key-input"
                       className="block text-[11px] font-medium"
                       style={{ color: textMuted }}
                     >
-                      自定义 Gemini / Lyria API Key（留空则自动使用服务端环境密钥）
+                      {isAndroidNative
+                        ? hasSavedAndroidKey
+                          ? `当前已保存密钥：${androidKeyStatus.maskedKey}（输入新密钥可覆盖保存）`
+                          : '输入 Gemini / Lyria API Key（将由 Android Keystore AES-256-GCM 硬件加密保存）'
+                        : '自定义 Gemini / Lyria API Key（留空则自动使用服务端环境密钥）'}
                     </label>
                     <div className="flex items-center gap-1.5">
                       <input
@@ -618,7 +707,13 @@ export function MusicStudioModal({
                         autoCorrect="off"
                         autoCapitalize="off"
                         spellCheck={false}
-                        placeholder="粘贴您的 Gemini API Key（仅本次会话内存生效）"
+                        placeholder={
+                          isAndroidNative
+                            ? hasSavedAndroidKey
+                              ? '留空将直接使用安全模块中已保存的密钥'
+                              : '粘贴 Gemini API Key，点击“加密保存”持久存储'
+                            : '粘贴您的 Gemini API Key（仅本次会话内存生效）'
+                        }
                         className="flex-1 min-h-[40px] rounded-xl border px-3 text-xs font-mono-num outline-none"
                         style={{
                           backgroundColor: surfaceBg,
@@ -639,7 +734,7 @@ export function MusicStudioModal({
                       >
                         {revealKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                       </button>
-                      {hasUserKey && (
+                      {!isAndroidNative && hasUserKey && (
                         <button
                           type="button"
                           onClick={() => onChangeSessionApiKey('')}
@@ -654,13 +749,76 @@ export function MusicStudioModal({
                         </button>
                       )}
                     </div>
+
+                    {isAndroidNative && (
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            data-testid="save-android-key-btn"
+                            onClick={handleSaveAndroidKey}
+                            disabled={!hasUserKey}
+                            className="min-h-[38px] px-3 rounded-xl font-semibold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            style={{
+                              backgroundColor: currentTheme.accentHex,
+                              color: currentTheme.accentTextHex,
+                            }}
+                          >
+                            <Lock className="w-3.5 h-3.5 shrink-0" />
+                            <span>加密保存至本机</span>
+                          </button>
+                          {hasSavedAndroidKey && (
+                            <button
+                              type="button"
+                              data-testid="clear-android-key-btn"
+                              onClick={handleClearAndroidKey}
+                              className="min-h-[38px] px-3 rounded-xl border text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                              style={{
+                                backgroundColor: surfaceBg,
+                                borderColor: borderCol,
+                                color: textMain,
+                              }}
+                            >
+                              <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                              <span>清除安全密钥</span>
+                            </button>
+                          )}
+                        </div>
+                        <label
+                          className="flex items-center gap-2 text-[11px] cursor-pointer select-none"
+                          style={{ color: textMuted }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={autoSaveAndroidKey}
+                            onChange={(e) => setAutoSaveAndroidKey(e.target.checked)}
+                            className="rounded"
+                          />
+                          <span>直接点击生成时，自动将新输入的密钥加密保存至 Android Keystore</span>
+                        </label>
+                      </div>
+                    )}
+
+                    {keyNotice && (
+                      <div
+                        data-testid="api-key-notice"
+                        className="flex items-center gap-1.5 text-[11px] font-medium"
+                        style={{ color: currentTheme.accentHex }}
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>{keyNotice}</span>
+                      </div>
+                    )}
+
                     <div className="flex items-center gap-1.5 text-[11px]" style={{ color: textMuted }}>
                       <ShieldCheck
                         className="w-3.5 h-3.5 shrink-0"
                         style={{ color: currentTheme.accentHex }}
                       />
                       <span>
-                        安全承诺：密钥仅保留在当前页面内存，绝不写入 localStorage、IndexedDB 或服务器日志。
+                        {isAndroidNative
+                          ? '安全保护：密钥由 Android Keystore (AES-256-GCM) 加密存放于本机隔离区并禁止云备份，仅在原生网络层使用，不回传明文给页面。'
+                          : '安全承诺：网页端密钥仅保留在当前页面内存，绝不写入 localStorage、IndexedDB 或服务器日志。'}
                       </span>
                     </div>
                   </div>

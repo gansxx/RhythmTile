@@ -32,6 +32,7 @@ interface TitleOverlayProps {
   onOpenMusicStudio: (initialTab?: 'upload' | 'lyria', showKeySettings?: boolean) => void;
   onOpenScoreHistory: () => void;
   hasSessionApiKey?: boolean;
+  isAndroidNative?: boolean;
 }
 
 const RATIO_PRESETS: Array<{ value: RatioScalePreset; label: string }> = [
@@ -59,6 +60,7 @@ export function TitleOverlay({
   onOpenMusicStudio,
   onOpenScoreHistory,
   hasSessionApiKey = false,
+  isAndroidNative = false,
 }: TitleOverlayProps) {
   const selectedStage =
     stages.find((s) => s.id === selectedStageId) ?? stages[0];
@@ -125,8 +127,12 @@ export function TitleOverlay({
           <button
             type="button"
             data-testid="open-ai-settings"
-            aria-label="AI 临时密钥设置"
-            title="设置临时 Gemini API Key（不留存本地）"
+            aria-label={isAndroidNative ? 'Android 安全密钥设置' : 'AI 临时密钥设置'}
+            title={
+              isAndroidNative
+                ? '管理 Android Keystore 加密保存的 Gemini API Key'
+                : '设置临时 Gemini API Key（不留存本地）'
+            }
             onClick={() => onOpenMusicStudio('lyria', true)}
             className="w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 transition-transform active:scale-95 cursor-pointer"
             style={{
