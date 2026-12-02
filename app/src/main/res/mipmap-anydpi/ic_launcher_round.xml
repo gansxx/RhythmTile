@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- API 24-25 fallback circular launcher background matching @color/ic_launcher_background -->
+    <path
+        android:fillColor="#0C1229"
+        android:pathData="M54,6 A48,48 0 1,1 53.99,6 Z" />
+
+    <!-- 4-lane rhythm track backdrop -->
+    <path
+        android:fillColor="#16224A"
+        android:pathData="M29,27 L37,27 Q39,27 39,29 L39,79 Q39,81 37,81 L29,81 Q27,81 27,79 L27,29 Q27,27 29,27 Z" />
+    <path
+        android:fillColor="#1A2856"
+        android:pathData="M43,27 L51,27 Q53,27 53,29 L53,79 Q53,81 51,81 L43,81 Q41,81 41,79 L41,29 Q41,27 43,27 Z" />
+    <path
+        android:fillColor="#16224A"
+        android:pathData="M57,27 L65,27 Q67,27 67,29 L67,79 Q67,81 65,81 L57,81 Q55,81 55,79 L55,29 Q55,27 57,27 Z" />
+    <path
+        android:fillColor="#1A2856"
+        android:pathData="M71,27 L79,27 Q81,27 81,29 L81,79 Q81,81 79,81 L71,81 Q69,81 69,79 L69,29 Q69,27 71,27 Z" />
+
+    <!-- Falling rhythm tiles -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M29.5,29 L36.5,29 Q38.5,29 38.5,31 L38.5,44 Q38.5,46 36.5,46 L29.5,46 Q27.5,46 27.5,44 L27.5,31 Q27.5,29 29.5,29 Z" />
+    <path
+        android:fillColor="#E0F2FE"
+        android:pathData="M30,30.5 L36,30.5 Q37,30.5 37,31.5 L37,33.5 Q37,34.5 36,34.5 L30,34.5 Q29,34.5 29,33.5 L29,31.5 Q29,30.5 30,30.5 Z" />
+
+    <path
+        android:fillColor="#A855F7"
+        android:pathData="M43.5,50 L50.5,50 Q52.5,50 52.5,52 L52.5,72 Q52.5,74 50.5,74 L43.5,74 Q41.5,74 41.5,72 L41.5,52 Q41.5,50 43.5,50 Z" />
+    <path
+        android:fillColor="#F3E8FF"
+        android:pathData="M44,51.5 L50,51.5 Q51,51.5 51,52.5 L51,54.5 Q51,55.5 50,55.5 L44,55.5 Q43,55.5 43,54.5 L43,52.5 Q43,51.5 44,51.5 Z" />
+
+    <path
+        android:fillColor="#22D3EE"
+        android:pathData="M57.5,33 L64.5,33 Q66.5,33 66.5,35 L66.5,55 Q66.5,57 64.5,57 L57.5,57 Q55.5,57 55.5,55 L55.5,35 Q55.5,33 57.5,33 Z" />
+    <path
+        android:fillColor="#CFFAFE"
+        android:pathData="M58,34.5 L64,34.5 Q65,34.5 65,35.5 L65,37.5 Q65,38.5 64,38.5 L58,38.5 Q57,38.5 57,37.5 L57,35.5 Q57,34.5 58,34.5 Z" />
+
+    <path
+        android:fillColor="#818CF8"
+        android:pathData="M71.5,43 L78.5,43 Q80.5,43 80.5,45 L80.5,60 Q80.5,62 78.5,62 L71.5,62 Q69.5,62 69.5,60 L69.5,45 Q69.5,43 71.5,43 Z" />
+    <path
+        android:fillColor="#E0E7FF"
+        android:pathData="M72,44.5 L78,44.5 Q79,44.5 79,45.5 L79,47.5 Q79,48.5 78,48.5 L72,48.5 Q71,48.5 71,47.5 L71,45.5 Q71,44.5 72,44.5 Z" />
+
+    <!-- Judgment line -->
+    <path
+        android:fillColor="#4D38BDF8"
+        android:pathData="M26,71 L82,71 Q83.5,71 83.5,72.5 L83.5,73.5 Q83.5,75 82,75 L26,75 Q24.5,75 24.5,73.5 L24.5,72.5 Q24.5,71 26,71 Z" />
+    <path
+        android:fillColor="#F8FAFC"
+        android:pathData="M26,72.2 L82,72.2 Q82.8,72.2 82.8,73 L82.8,73 Q82.8,73.8 82,73.8 L26,73.8 Q25.2,73.8 25.2,73 L25.2,73 Q25.2,72.2 26,72.2 Z" />
+
+    <path
+        android:fillColor="#FDE047"
+        android:pathData="M47,67.5 L49.5,73 L47,78.5 L44.5,73 Z" />
+</vector>
