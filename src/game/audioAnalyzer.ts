@@ -11,6 +11,28 @@ function clamp(v: number, min: number, max: number): number {
 }
 
 /**
+ * Convenience wrapper for Web Audio API AudioBuffer objects: mixes down to
+ * mono PCM and runs the pure signal analyzer.
+ */
+export function analyzeAudioBuffer(audioBuffer: AudioBuffer): AudioAnalysisResult {
+  const length = audioBuffer.length;
+  const channels = Math.max(1, audioBuffer.numberOfChannels);
+  const mono = new Float32Array(length);
+  if (channels === 1) {
+    mono.set(audioBuffer.getChannelData(0));
+  } else {
+    const scale = 1 / channels;
+    for (let c = 0; c < channels; c++) {
+      const data = audioBuffer.getChannelData(c);
+      for (let i = 0; i < length; i++) {
+        mono[i] += data[i] * scale;
+      }
+    }
+  }
+  return analyzePcmSamples(mono, audioBuffer.sampleRate);
+}
+
+/**
  * Pure PCM audio signal analyzer.
  * Computes onset flux, estimates BPM via autocorrelation on the onset envelope,
  * measures low-band bass vs high-frequency brightness, and segments the track

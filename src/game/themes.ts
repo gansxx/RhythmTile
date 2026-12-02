@@ -319,6 +319,7 @@ export const VISUAL_THEMES: Record<ThemeId, VisualTheme> = {
 };
 
 export const THEME_LIST: VisualTheme[] = Object.values(VISUAL_THEMES);
+export const VISUAL_THEME_LIST: VisualTheme[] = THEME_LIST;
 
 /**
  * Classifies an audio track's acoustic signature (BPM, brightness, bass punch,

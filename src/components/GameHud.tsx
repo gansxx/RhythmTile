@@ -1,12 +1,12 @@
-import { Pause, RotateCcw, Volume2, VolumeX } from 'lucide-react';
-import type { VisualTheme } from '../game/themes';
+import { Flame, Pause, RotateCcw, Volume2, VolumeX } from 'lucide-react';
+import type { GameSkinPack } from '../game/skinEngine';
 import type { RunStatsSnapshot, StageConfig } from '../game/types';
 import type { HudBridgeRef } from './GameCanvas';
 import { VitalitySocket } from './TitleEmblem';
 
 interface GameHudProps {
   stage: StageConfig;
-  theme: VisualTheme;
+  skin: GameSkinPack;
   snapshot: RunStatsSnapshot;
   activeModuleName: string;
   muted: boolean;
@@ -18,7 +18,7 @@ interface GameHudProps {
 
 export function GameHud({
   stage,
-  theme,
+  skin,
   snapshot,
   activeModuleName,
   muted,
@@ -28,21 +28,35 @@ export function GameHud({
   onToggleMute,
 }: GameHudProps) {
   const isEndless = snapshot.mode === 'endless';
+  const isPixel = skin.ui.fontStyle === 'pixel' || skin.ui.borderRadiusPx === 0;
+  const radius = `${Math.min(14, skin.ui.borderRadiusPx)}px`;
+  const borderWidth = `${skin.ui.borderWidthPx}px`;
+  const boxShadow =
+    skin.ui.shadowStyle === 'hard-pixel'
+      ? '3px 3px 0px rgba(0, 0, 0, 0.88)'
+      : skin.ui.shadowStyle === 'neon-glow'
+        ? `0 0 12px ${skin.canvas.judgmentGlowColor}`
+        : 'none';
+
+  const surfaceStyle = {
+    backgroundColor: skin.ui.surfaceBg,
+    borderColor: snapshot.feverActive ? '#facc15' : skin.ui.borderColor,
+    borderRadius: radius,
+    borderWidth,
+    boxShadow,
+  };
 
   return (
     <div
       className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between p-3 sm:p-5"
       aria-label="演奏状态栏"
     >
-      {/* Top Perimeter HUD Bar — compact, world-matched rgba surfaces, zero backdrop-blur */}
-      <div className="w-full max-w-6xl mx-auto flex items-start justify-between gap-2 sm:gap-4">
-        {/* Top-Left Cluster: Vitality Sockets + Active Rhythm Module */}
+      {/* Top Perimeter HUD Bar */}
+      <div className="w-full max-w-6xl mx-auto flex items-start justify-between gap-1.5 sm:gap-4">
+        {/* Top-Left Cluster: Vitality + Module + Song Progress + FEVER 2x Meter */}
         <div
-          className="px-2.5 py-2 sm:px-3 rounded-xl border min-w-0 max-w-[132px] sm:max-w-[248px] overflow-hidden"
-          style={{
-            backgroundColor: theme.hudSurface,
-            borderColor: theme.hudBorder,
-          }}
+          className="px-2 py-1.5 sm:px-3 sm:py-2 min-w-0 max-w-[138px] sm:max-w-[260px] overflow-hidden border-solid"
+          style={surfaceStyle}
         >
           <div
             className="flex items-center gap-1 sm:gap-1.5"
@@ -59,21 +73,21 @@ export function GameHud({
                 <VitalitySocket
                   key={idx}
                   state={state}
-                  accentHex={theme.accentHex}
+                  accentHex={skin.ui.accentHex}
                 />
               );
             })}
             <span
               className="hidden sm:inline ml-1 text-[11px] font-mono-num whitespace-nowrap"
-              style={{ color: theme.hudTextMuted }}
+              style={{ color: skin.ui.textMuted }}
             >
               {isEndless ? `无尽 · ${stage.bpm} BPM` : `${stage.bpm} BPM`}
             </span>
           </div>
 
           <div
-            className="mt-1.5 text-[11px] font-medium truncate"
-            style={{ color: theme.hudTextPrimary }}
+            className="mt-1 text-[10.5px] sm:text-[11px] font-medium truncate leading-tight"
+            style={{ color: skin.ui.textPrimary }}
           >
             <span
               ref={(el) => {
@@ -84,10 +98,13 @@ export function GameHud({
             </span>
           </div>
 
-          {/* Smooth 60Hz progress bar mutated via scaleX ref */}
+          {/* Song progress bar */}
           <div
-            className="mt-1.5 h-1.5 w-full rounded-full overflow-hidden"
-            style={{ backgroundColor: 'rgba(148, 163, 184, 0.25)' }}
+            className="mt-1 h-1.5 w-full overflow-hidden"
+            style={{
+              backgroundColor: 'rgba(148, 163, 184, 0.25)',
+              borderRadius: isPixel ? '0px' : '9999px',
+            }}
           >
             <div
               ref={(el) => {
@@ -95,40 +112,72 @@ export function GameHud({
               }}
               className="h-full w-full origin-left"
               style={{
-                backgroundColor: theme.accentHex,
+                backgroundColor: skin.ui.accentHex,
                 transform: `scaleX(${snapshot.progressRatio})`,
               }}
             />
           </div>
+
+          {/* FEVER 2x Surge Gauge */}
+          <div className="mt-1 flex items-center gap-1">
+            <Flame
+              className="w-3 h-3 shrink-0"
+              style={{ color: snapshot.feverActive ? '#facc15' : skin.ui.accentHex }}
+            />
+            <div
+              className="flex-1 h-1.5 overflow-hidden"
+              style={{
+                backgroundColor: 'rgba(148, 163, 184, 0.22)',
+                borderRadius: isPixel ? '0px' : '9999px',
+              }}
+            >
+              <div
+                ref={(el) => {
+                  hudBridgeRef.current.feverBarEl = el;
+                }}
+                className="h-full w-full origin-left transition-colors"
+                style={{
+                  backgroundColor: snapshot.feverActive ? '#facc15' : skin.ui.accentHex,
+                  transform: `scaleX(${snapshot.feverCharge / 100})`,
+                }}
+              />
+            </div>
+            <span
+              ref={(el) => {
+                hudBridgeRef.current.feverLabelEl = el;
+              }}
+              className="text-[9px] sm:text-[9.5px] font-mono-num font-bold whitespace-nowrap leading-none"
+              style={{ color: snapshot.feverActive ? '#facc15' : skin.ui.textMuted }}
+            >
+              {snapshot.feverActive
+                ? `FEVER 2× (${snapshot.feverRemainingSec.toFixed(1)}s)`
+                : `FEVER ${snapshot.feverCharge}%`}
+            </span>
+          </div>
         </div>
 
-        {/* Top-Center Hero Score & Combo Readout (~2.8:1 hero-to-kicker ratio) */}
+        {/* Top-Center Hero Score & Combo Readout */}
         <div
-          className="px-3.5 py-1.5 sm:px-6 sm:py-2 rounded-xl border text-center shrink-0"
-          style={{
-            backgroundColor: theme.hudSurface,
-            borderColor: theme.hudBorder,
-          }}
+          className="px-3 py-1 sm:px-5 sm:py-1.5 border-solid text-center shrink-0"
+          style={surfaceStyle}
         >
           <div
             ref={(el) => {
               hudBridgeRef.current.kickerTextEl = el;
             }}
             data-testid="hud-kicker"
-            className="text-[10px] font-mono-num font-medium tracking-wider whitespace-nowrap"
-            style={{ color: isEndless ? theme.accentHex : theme.hudTextMuted }}
+            className="text-[9.5px] sm:text-[10px] font-mono-num font-medium tracking-wider whitespace-nowrap leading-tight"
+            style={{ color: isEndless ? skin.ui.accentHex : skin.ui.textMuted }}
           >
             {isEndless
               ? `无尽第 ${snapshot.endlessLap} 轮 · ${snapshot.speedMultiplier.toFixed(2)}×`
               : `${stage.bpm} BPM · ${stage.ratioScale}x`}
           </div>
           <div
-            className="font-display text-2xl sm:text-4xl font-extrabold leading-tight tabular-nums"
+            className="font-display text-xl sm:text-3xl font-extrabold leading-tight tabular-nums mt-0.5"
             style={{
-              color: theme.hudTextPrimary,
-              textShadow: theme.isLight
-                ? 'none'
-                : '0 2px 10px rgba(0,0,0,0.45)',
+              color: snapshot.feverActive ? '#facc15' : skin.ui.textPrimary,
+              textShadow: skin.isLight ? 'none' : '0 2px 10px rgba(0,0,0,0.45)',
             }}
           >
             <span
@@ -144,9 +193,9 @@ export function GameHud({
             ref={(el) => {
               hudBridgeRef.current.comboWrapEl = el;
             }}
-            className="text-xs font-bold tabular-nums transition-opacity duration-150"
+            className="h-3.5 text-[10.5px] sm:text-xs font-bold tabular-nums leading-tight transition-opacity duration-150"
             style={{
-              color: theme.accentHex,
+              color: snapshot.feverActive ? '#facc15' : skin.ui.accentHex,
               opacity: snapshot.combo >= 2 ? 1 : 0,
             }}
           >
@@ -161,8 +210,8 @@ export function GameHud({
           </div>
         </div>
 
-        {/* Top-Right Compact Utility Controls (>=44px Android touch targets, tabIndex=-1) */}
-        <div className="flex items-center gap-1.5 sm:gap-2 pointer-events-auto shrink-0">
+        {/* Top-Right Compact Utility Controls */}
+        <div className="flex items-center gap-1 sm:gap-2 pointer-events-auto shrink-0">
           <button
             type="button"
             tabIndex={-1}
@@ -172,14 +221,10 @@ export function GameHud({
               e.currentTarget.blur();
               onToggleMute();
             }}
-            className="w-11 h-11 rounded-xl border flex items-center justify-center transition-transform active:scale-95 cursor-pointer"
-            style={{
-              backgroundColor: theme.hudSurface,
-              borderColor: theme.hudBorder,
-              color: theme.hudTextPrimary,
-            }}
+            className="w-10 h-10 sm:w-11 sm:h-11 border-solid flex items-center justify-center transition-transform active:scale-95 cursor-pointer"
+            style={{ ...surfaceStyle, color: skin.ui.textPrimary }}
           >
-            {muted ? <VolumeX className="w-5 h-5" /> : <Volume2 className="w-5 h-5" />}
+            {muted ? <VolumeX className="w-4 h-4 sm:w-5 sm:h-5" /> : <Volume2 className="w-4 h-4 sm:w-5 sm:h-5" />}
           </button>
 
           <button
@@ -191,14 +236,10 @@ export function GameHud({
               e.currentTarget.blur();
               onRestart();
             }}
-            className="w-11 h-11 rounded-xl border flex items-center justify-center transition-transform active:scale-95 cursor-pointer"
-            style={{
-              backgroundColor: theme.hudSurface,
-              borderColor: theme.hudBorder,
-              color: theme.hudTextPrimary,
-            }}
+            className="w-10 h-10 sm:w-11 sm:h-11 border-solid flex items-center justify-center transition-transform active:scale-95 cursor-pointer"
+            style={{ ...surfaceStyle, color: skin.ui.textPrimary }}
           >
-            <RotateCcw className="w-5 h-5" />
+            <RotateCcw className="w-4 h-4 sm:w-5 sm:h-5" />
           </button>
 
           <button
@@ -210,14 +251,10 @@ export function GameHud({
               e.currentTarget.blur();
               onPause();
             }}
-            className="w-11 h-11 rounded-xl border flex items-center justify-center transition-transform active:scale-95 cursor-pointer"
-            style={{
-              backgroundColor: theme.hudSurface,
-              borderColor: theme.hudBorder,
-              color: theme.hudTextPrimary,
-            }}
+            className="w-10 h-10 sm:w-11 sm:h-11 border-solid flex items-center justify-center transition-transform active:scale-95 cursor-pointer"
+            style={{ ...surfaceStyle, color: skin.ui.textPrimary }}
           >
-            <Pause className="w-5 h-5" />
+            <Pause className="w-4 h-4 sm:w-5 sm:h-5" />
           </button>
         </div>
       </div>

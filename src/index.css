@@ -5,6 +5,18 @@
     --font-display: 'Outfit', 'Noto Sans SC', system-ui, -apple-system, sans-serif;
     --font-body: 'Noto Sans SC', 'Outfit', system-ui, -apple-system, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    --skin-bg-gradient: linear-gradient(160deg, #0b1021 0%, #151c38 100%);
+    --skin-panel-bg: rgba(12, 18, 38, 0.84);
+    --skin-panel-border: rgba(255, 255, 255, 0.14);
+    --skin-text-primary: #f8fafc;
+    --skin-text-secondary: #cbd5e1;
+    --skin-accent: #f59e0b;
+    --skin-accent-contrast: #111827;
+    --skin-radius: 16px;
+    --skin-border-width: 1px;
+    --skin-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    --skin-blur: 14px;
+    --skin-scanline-opacity: 0;
   }
 
   html,
@@ -37,6 +49,87 @@
 
 .game-canvas-touch {
   touch-action: none;
+}
+
+/* Declarative Dynamic AI Skin Surface Primitives */
+.skin-panel {
+  background-color: var(--skin-panel-bg);
+  border-width: var(--skin-border-width);
+  border-style: solid;
+  border-color: var(--skin-panel-border);
+  border-radius: var(--skin-radius);
+  box-shadow: var(--skin-shadow);
+  backdrop-filter: blur(var(--skin-blur));
+  -webkit-backdrop-filter: blur(var(--skin-blur));
+  color: var(--skin-text-primary);
+}
+
+.skin-card {
+  border-radius: calc(var(--skin-radius) * 0.85);
+  border-width: var(--skin-border-width);
+  border-style: solid;
+  border-color: var(--skin-panel-border);
+  box-shadow: var(--skin-shadow);
+}
+
+.skin-btn {
+  border-radius: calc(var(--skin-radius) * 0.75);
+  border-width: var(--skin-border-width);
+  border-style: solid;
+}
+
+.skin-accent-btn {
+  background-color: var(--skin-accent);
+  color: var(--skin-accent-contrast);
+  border-radius: calc(var(--skin-radius) * 0.75);
+  border-width: var(--skin-border-width);
+  border-style: solid;
+  border-color: var(--skin-accent);
+  box-shadow: var(--skin-shadow);
+}
+
+/* Pixel-Art Structural Overrides driven by data-skin-font & data-skin-pixelated */
+[data-skin-font='pixel'] .font-display {
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+[data-skin-pixelated='true'] canvas,
+[data-skin-pixelated='true'] img.skin-backdrop-img {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+[data-skin-pattern='pixel-dither'] .skin-panel {
+  background-image:
+    radial-gradient(rgba(255, 255, 255, 0.04) 1px, transparent 0),
+    radial-gradient(rgba(0, 0, 0, 0.14) 1px, transparent 0);
+  background-size: 6px 6px;
+  background-position: 0 0, 3px 3px;
+}
+
+[data-skin-pattern='grid'] .skin-panel {
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.04) 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+
+[data-skin-pattern='dots'] .skin-panel {
+  background-image: radial-gradient(rgba(255, 255, 255, 0.06) 1px, transparent 1px);
+  background-size: 10px 10px;
+}
+
+.skin-scanlines {
+  pointer-events: none;
+  background-image: repeating-linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0) 0px,
+    rgba(0, 0, 0, 0) 2px,
+    rgba(0, 0, 0, 0.55) 2px,
+    rgba(0, 0, 0, 0.55) 4px
+  );
+  opacity: var(--skin-scanline-opacity, 0);
 }
 
 @media (prefers-reduced-motion: reduce) {

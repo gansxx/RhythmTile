@@ -110,6 +110,67 @@ export interface GeneratedRhythmChart {
   suggestedThemeId: ThemeId;
 }
 
+export type AppTabId = 'play' | 'music' | 'ai' | 'settings';
+
+export type MusicCategoryId =
+  | 'piano'
+  | 'oriental'
+  | 'electronic'
+  | 'orchestral'
+  | 'pixel-arcade'
+  | 'groove';
+
+export type RemixStyleId =
+  | 'standard'
+  | 'hyper'
+  | 'chill'
+  | 'mirror'
+  | 'syncopated';
+
+export interface MusicFolder {
+  id: string;
+  name: string;
+  createdAt: number;
+}
+
+export type AchievementId =
+  | 'first-clear'
+  | 'full-combo'
+  | 'combo-50'
+  | 'fever-surge'
+  | 'endless-lap-3'
+  | 'ai-composer'
+  | 'skin-collector'
+  | 'daily-champion';
+
+export interface DailyChallengeConfig {
+  dateKey: string;
+  stageId: string;
+  stageTitle: string;
+  ratioScale: RatioScalePreset;
+  targetAccuracy: number;
+  targetCombo: number;
+  label: string;
+}
+
+export interface PlayerProgress {
+  totalPlays: number;
+  dailyStreak: number;
+  lastPlayedDate: string | null;
+  completedDailyDates: string[];
+  unlockedAchievements: AchievementId[];
+  totalFeversTriggered: number;
+}
+
+export type AiStyleProvider = 'gemini' | 'openai';
+
+export interface AiStyleProviderPrefs {
+  provider: AiStyleProvider;
+  geminiModel: string;
+  openaiBaseUrl: string;
+  openaiModel: string;
+}
+
 export interface StageConfig {
   id: string;
   stageNumber: number; // 1, 2, 3, or 4+ for custom tracks
@@ -130,6 +191,16 @@ export interface StageConfig {
   chart?: GeneratedRhythmChart;
   analysis?: AudioAnalysisResult;
   persistedOffline?: boolean;
+  // Library management & classification fields
+  favorite?: boolean;
+  category?: MusicCategoryId;
+  categoryConfidence?: number;
+  categoryMethod?: 'gemini-decision-1' | 'acoustic-lite' | 'manual';
+  folderIds?: string[];
+  remixOfId?: string;
+  remixStyle?: RemixStyleId;
+  createdAt?: number;
+  aiPrompt?: string;
 }
 
 export type JudgmentGrade = 'PERFECT' | 'GREAT' | 'GOOD' | 'MISS' | 'WHITE_TILE';
@@ -165,6 +236,10 @@ export interface RunStatsSnapshot {
   endlessLap: number;
   speedMultiplier: number;
   survivalSec: number;
+  feverCharge: number; // 0..100
+  feverActive: boolean;
+  feverRemainingSec: number;
+  feverTriggeredCount: number;
   outcome: 'victory' | 'gameover' | 'playing';
 }
 

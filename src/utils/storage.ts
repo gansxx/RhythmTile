@@ -1,8 +1,24 @@
-import type { PlayMode, ScoreRecord, StageConfig } from '../game/types';
+import { createDefaultPlayerProgress } from '../game/engagement';
+import { sanitizeGameSkinPack, type GameSkinPack } from '../game/skinEngine';
+import type {
+  AiStyleProviderPrefs,
+  MusicCategoryId,
+  MusicFolder,
+  PlayMode,
+  PlayerProgress,
+  ScoreRecord,
+  StageConfig,
+} from '../game/types';
 
 const STAGE_BEST_KEY = 'rhythm_tiles_best_scores_v1';
 const ENDLESS_BEST_KEY = 'rhythm_tiles_endless_best_scores_v1';
 const SCORE_RECORDS_KEY = 'rhythm_tiles_score_records_v1';
+const FOLDERS_KEY = 'rhythm_tiles_music_folders_v1';
+const TRACK_META_OVERRIDES_KEY = 'rhythm_tiles_track_meta_overrides_v1';
+const CUSTOM_SKINS_KEY = 'rhythm_tiles_custom_skins_v1';
+const ACTIVE_SKIN_ID_KEY = 'rhythm_tiles_active_skin_id_v1';
+const AI_PROVIDER_PREFS_KEY = 'rhythm_tiles_ai_provider_prefs_v1';
+const PLAYER_PROGRESS_KEY = 'rhythm_tiles_player_progress_v1';
 const MAX_SCORE_RECORDS = 120;
 
 const DB_NAME = 'rhythm_tiles_offline_db';
@@ -15,6 +31,15 @@ export interface PersistedCustomTrack {
   audioBytes: ArrayBuffer;
   mimeType: string;
   createdAt: number;
+}
+
+export interface TrackMetaOverride {
+  title?: string;
+  favorite?: boolean;
+  folderIds?: string[];
+  category?: MusicCategoryId;
+  categoryConfidence?: number;
+  categoryMethod?: 'gemini-decision-1' | 'acoustic-lite' | 'manual';
 }
 
 function safeLocalStorage(): Storage | null {
@@ -102,6 +127,209 @@ export function clearScoreRecords(): void {
   }
 }
 
+// --- Custom Music Folders ---
+
+export function loadMusicFolders(): MusicFolder[] {
+  const storage = safeLocalStorage();
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(FOLDERS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as MusicFolder[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveMusicFolders(folders: MusicFolder[]): void {
+  const storage = safeLocalStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(FOLDERS_KEY, JSON.stringify(folders.slice(0, 40)));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+// --- Track Metadata Overrides (applies to builtin tracks too) ---
+
+export function loadTrackMetaOverrides(): Record<string, TrackMetaOverride> {
+  const storage = safeLocalStorage();
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(TRACK_META_OVERRIDES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object'
+      ? (parsed as Record<string, TrackMetaOverride>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveTrackMetaOverrides(map: Record<string, TrackMetaOverride>): void {
+  const storage = safeLocalStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(TRACK_META_OVERRIDES_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+// --- Dynamic AI Skins ---
+
+export function loadCustomSkins(): GameSkinPack[] {
+  const storage = safeLocalStorage();
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(CUSTOM_SKINS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((item) => sanitizeGameSkinPack(item))
+      .slice(0, 24);
+  } catch {
+    return [];
+  }
+}
+
+export function saveCustomSkins(skins: GameSkinPack[]): void {
+  const storage = safeLocalStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(CUSTOM_SKINS_KEY, JSON.stringify(skins.slice(0, 24)));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+export function loadActiveSkinId(): string | null {
+  const storage = safeLocalStorage();
+  if (!storage) return null;
+  try {
+    return storage.getItem(ACTIVE_SKIN_ID_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveActiveSkinId(skinId: string | null): void {
+  const storage = safeLocalStorage();
+  if (!storage) return;
+  try {
+    if (!skinId) storage.removeItem(ACTIVE_SKIN_ID_KEY);
+    else storage.setItem(ACTIVE_SKIN_ID_KEY, skinId);
+  } catch {
+    // Ignore errors
+  }
+}
+
+// --- Non-Secret AI Style Provider Preferences (NEVER stores API keys!) ---
+
+export const DEFAULT_AI_PROVIDER_PREFS: AiStyleProviderPrefs = {
+  provider: 'gemini',
+  geminiModel: 'gemini-4-hydrogen',
+  openaiBaseUrl: 'https://api.openai.com/v1',
+  openaiModel: 'gpt-4o-mini',
+};
+
+const VALID_GEMINI_SKIN_MODELS = new Set([
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
+  'gemini-4-neon',
+]);
+
+export function loadAiProviderPrefs(): AiStyleProviderPrefs {
+  const storage = safeLocalStorage();
+  if (!storage) return { ...DEFAULT_AI_PROVIDER_PREFS };
+  try {
+    const raw = storage.getItem(AI_PROVIDER_PREFS_KEY);
+    if (!raw) return { ...DEFAULT_AI_PROVIDER_PREFS };
+    const parsed = JSON.parse(raw) as Partial<AiStyleProviderPrefs>;
+    const savedModel = typeof parsed.geminiModel === 'string' ? parsed.geminiModel.trim() : '';
+    return {
+      provider: parsed.provider === 'openai' ? 'openai' : 'gemini',
+      geminiModel: VALID_GEMINI_SKIN_MODELS.has(savedModel)
+        ? savedModel
+        : DEFAULT_AI_PROVIDER_PREFS.geminiModel,
+      openaiBaseUrl:
+        typeof parsed.openaiBaseUrl === 'string' && parsed.openaiBaseUrl.trim()
+          ? parsed.openaiBaseUrl.trim()
+          : DEFAULT_AI_PROVIDER_PREFS.openaiBaseUrl,
+      openaiModel:
+        typeof parsed.openaiModel === 'string' && parsed.openaiModel.trim()
+          ? parsed.openaiModel.trim()
+          : DEFAULT_AI_PROVIDER_PREFS.openaiModel,
+    };
+  } catch {
+    return { ...DEFAULT_AI_PROVIDER_PREFS };
+  }
+}
+
+export function saveAiProviderPrefs(prefs: AiStyleProviderPrefs): void {
+  const storage = safeLocalStorage();
+  if (!storage) return;
+  try {
+    // Persist ONLY non-secret endpoint/model choices — NEVER API keys
+    storage.setItem(
+      AI_PROVIDER_PREFS_KEY,
+      JSON.stringify({
+        provider: prefs.provider,
+        geminiModel: prefs.geminiModel,
+        openaiBaseUrl: prefs.openaiBaseUrl,
+        openaiModel: prefs.openaiModel,
+      }),
+    );
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+// --- Player Engagement Progress ---
+
+export function loadPlayerProgress(): PlayerProgress {
+  const storage = safeLocalStorage();
+  if (!storage) return createDefaultPlayerProgress();
+  try {
+    const raw = storage.getItem(PLAYER_PROGRESS_KEY);
+    if (!raw) return createDefaultPlayerProgress();
+    const parsed = JSON.parse(raw) as Partial<PlayerProgress>;
+    const defaults = createDefaultPlayerProgress();
+    return {
+      totalPlays: typeof parsed.totalPlays === 'number' ? parsed.totalPlays : defaults.totalPlays,
+      dailyStreak: typeof parsed.dailyStreak === 'number' ? parsed.dailyStreak : defaults.dailyStreak,
+      lastPlayedDate: typeof parsed.lastPlayedDate === 'string' ? parsed.lastPlayedDate : null,
+      completedDailyDates: Array.isArray(parsed.completedDailyDates)
+        ? parsed.completedDailyDates.filter((d): d is string => typeof d === 'string')
+        : [],
+      unlockedAchievements: Array.isArray(parsed.unlockedAchievements)
+        ? parsed.unlockedAchievements
+        : [],
+      totalFeversTriggered:
+        typeof parsed.totalFeversTriggered === 'number' ? parsed.totalFeversTriggered : 0,
+    };
+  } catch {
+    return createDefaultPlayerProgress();
+  }
+}
+
+export function savePlayerProgress(progress: PlayerProgress): void {
+  const storage = safeLocalStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(PLAYER_PROGRESS_KEY, JSON.stringify(progress));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+// --- IndexedDB Offline Custom & Remix Track Store ---
+
 function openTracksDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') {
     return Promise.resolve(null);
@@ -130,18 +358,17 @@ export async function savePersistedCustomTrack(
 ): Promise<boolean> {
   const db = await openTracksDb();
   if (!db) return false;
-  // Clone bytes to avoid detached buffer errors
   const clonedBytes = audioBytes.slice(0);
   const record: PersistedCustomTrack = {
     id: stage.id,
     stage: {
       ...stage,
-      audioDataUrl: undefined, // Keep binary in audioBytes instead of duplicating base64
+      audioDataUrl: undefined,
       persistedOffline: true,
     },
     audioBytes: clonedBytes,
     mimeType: mimeType || 'audio/mpeg',
-    createdAt: Date.now(),
+    createdAt: stage.createdAt ?? Date.now(),
   };
 
   return new Promise((resolve) => {
@@ -163,8 +390,33 @@ export async function savePersistedCustomTrack(
   });
 }
 
+export async function getPersistedCustomTrack(
+  stageId: string,
+): Promise<PersistedCustomTrack | null> {
+  const db = await openTracksDb();
+  if (!db) return null;
+
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(TRACKS_STORE, 'readonly');
+      const req = tx.objectStore(TRACKS_STORE).get(stageId);
+      req.onsuccess = () => {
+        db.close();
+        resolve((req.result as PersistedCustomTrack | undefined) ?? null);
+      };
+      req.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+    } catch {
+      db.close();
+      resolve(null);
+    }
+  });
+}
+
 export async function updatePersistedCustomTrackMeta(stage: StageConfig): Promise<void> {
-  if (stage.source === 'builtin') return;
+  if (stage.source === 'builtin' && !stage.remixOfId) return;
   const db = await openTracksDb();
   if (!db) return;
 
@@ -247,4 +499,15 @@ export async function deletePersistedCustomTrack(stageId: string): Promise<void>
       resolve();
     }
   });
+}
+
+export function triggerFileDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
 }

@@ -510,3 +510,228 @@ test('Test 7: Android native bridge routes Lyria + Keystore cleanly and Web JSON
   }
 });
 
+test('Test 8: Dynamic AI Skin Engine provides structural Pixel Arcade sample and sanitizes untrusted AI JSON', async () => {
+  const { PIXEL_ARCADE_SKIN, SAMPLE_SKIN_PACKS, sanitizeGameSkinPack } = await import(
+    './skinEngine'
+  );
+
+  assert.ok(SAMPLE_SKIN_PACKS.length >= 3);
+  assert.equal(PIXEL_ARCADE_SKIN.ui.fontStyle, 'pixel');
+  assert.equal(PIXEL_ARCADE_SKIN.ui.borderRadiusPx, 0);
+  assert.equal(PIXEL_ARCADE_SKIN.ui.shadowStyle, 'hard-pixel');
+  assert.equal(PIXEL_ARCADE_SKIN.canvas.tileShape, 'pixel-bevel');
+  assert.equal(PIXEL_ARCADE_SKIN.canvas.tileTexture, 'pixel-dither');
+  assert.equal(PIXEL_ARCADE_SKIN.canvas.particleShape, 'pixel-square');
+  assert.equal(PIXEL_ARCADE_SKIN.canvas.pixelateCanvas, true);
+  assert.ok(PIXEL_ARCADE_SKIN.canvas.scanlineOpacity > 0);
+
+  // Untrusted AI payload attempting XSS / CSS injection / bad URL / out-of-range values
+  const malicious = {
+    name: '<script>alert(1)</script>赛博霓虹',
+    ui: {
+      fontStyle: 'expression(alert(1))',
+      borderRadiusPx: 9999,
+      backdropUrl: 'javascript:alert(1)',
+      accentHex: 'red; background:url(https://evil.test)',
+    },
+    canvas: {
+      tileShape: 'evil-shape',
+      scanlineOpacity: 50,
+    },
+  };
+  const safe = sanitizeGameSkinPack(malicious, { author: 'openai' });
+  assert.equal(safe.author, 'openai');
+  assert.ok(!safe.name.includes('<script>'));
+  assert.equal(safe.ui.backdropUrl, undefined);
+  assert.ok(safe.ui.borderRadiusPx <= 24);
+  assert.ok(safe.canvas.scanlineOpacity <= 0.25);
+  assert.ok(!safe.ui.accentHex.includes('url('));
+});
+
+test('Test 9: Music taxonomy lightweight classifier and Remix generator (mirror & syncopated)', async () => {
+  const { classifyMusicLightweight, createRemixStage } = await import('./musicTaxonomy');
+
+  assert.equal(
+    classifyMusicLightweight({ title: '8-Bit Retro Boss Chiptune', bpm: 152 }).category,
+    'pixel-arcade',
+  );
+  assert.equal(
+    classifyMusicLightweight({ title: '青岚竹笛古筝夜雨', bpm: 102 }).category,
+    'oriental',
+  );
+  assert.equal(
+    classifyMusicLightweight({ title: 'Neon Cyber Trance Drop', bpm: 142 }).category,
+    'electronic',
+  );
+
+  const stages = pickDefaultThreeStages(20261129, 1.0);
+  const src = stages[0];
+  const mirrorRemix = createRemixStage(src, {
+    remixTitle: '镜像测试',
+    remixStyle: 'mirror',
+    ratioScale: 1.0,
+    seed: 12345,
+  });
+  assert.equal(mirrorRemix.remixOfId, src.id);
+  assert.equal(mirrorRemix.remixStyle, 'mirror');
+  assert.ok((mirrorRemix.chart?.tiles.length ?? 0) > 10);
+
+  const syncRemix = createRemixStage(src, {
+    remixTitle: '切分双押测试',
+    remixStyle: 'syncopated',
+    ratioScale: 1.25,
+    seed: 12345,
+  });
+  assert.ok(
+    (syncRemix.chart?.metrics.chordPairCount ?? 0) > 0,
+    'Syncopated remix should include chord pairs',
+  );
+});
+
+test('Test 10: RhythmGameEngine charges and triggers FEVER 2x surge on consecutive hits', () => {
+  const stages = pickDefaultThreeStages(20261129, 1.0);
+  const stage = stages[0];
+  assert.ok(stage.chart);
+
+  const engine = new RhythmGameEngine(stage.chart, stage.starThresholds, 0, {
+    mode: 'stage',
+    analysis: stage.analysis,
+    ratioScale: 1.0,
+  });
+
+  // Hit 13 consecutive tiles PERFECT (13 * 8% = 104% -> activates FEVER 2x on hit 13!)
+  let activated = false;
+  let scoreDuringFever = 0;
+  for (let i = 0; i < Math.min(15, stage.chart.tiles.length); i++) {
+    const tile = stage.chart.tiles[i];
+    const outcome = engine.handleLanePress(tile.lane, tile.timeSec);
+    assert.equal(outcome.hit, true);
+    if (outcome.feverActivatedNow) activated = true;
+    if (i === 13) scoreDuringFever = outcome.scoreDelta;
+    engine.handleLaneRelease(tile.lane);
+  }
+
+  assert.equal(activated, true, '13 PERFECT hits should activate FEVER 2x');
+  assert.equal(engine.feverActive, true);
+  assert.equal(engine.feverTriggeredCount, 1);
+  assert.ok(scoreDuringFever >= 600, `Expected 2x fever score delta >= 600, got ${scoreDuringFever}`);
+
+  // Tick past FEVER_DURATION_SEC (8.0s) and ensure FEVER expires cleanly
+  engine.tick(stage.chart.tiles[14].timeSec + 0.1, 8.5);
+  assert.equal(engine.feverActive, false);
+  assert.equal(engine.feverCharge, 0);
+});
+
+test('Test 11: Engagement loop computes deterministic Daily Challenge, Mastery Rank, Streak, and Achievements', async () => {
+  const {
+    computeMasteryRank,
+    computeNextStreak,
+    createDefaultPlayerProgress,
+    evaluateRunProgress,
+    getDailyChallenge,
+  } = await import('./engagement');
+
+  const stages = pickDefaultThreeStages(20261129, 1.0);
+  const d1 = getDailyChallenge(stages, '2026-12-02');
+  const d2 = getDailyChallenge(stages, '2026-12-02');
+  assert.equal(d1.stageId, d2.stageId);
+  assert.equal(d1.ratioScale, d2.ratioScale);
+
+  assert.equal(computeMasteryRank(98, 0, 0), 'S+');
+  assert.equal(computeMasteryRank(94, 1, 0), 'S');
+  assert.equal(computeMasteryRank(86, 2, 0), 'A');
+  assert.equal(computeMasteryRank(60, 5, 1), 'C');
+
+  assert.equal(computeNextStreak(null, 0, '2026-12-02'), 1);
+  assert.equal(computeNextStreak('2026-12-01', 3, '2026-12-02'), 4);
+  assert.equal(computeNextStreak('2026-11-28', 3, '2026-12-02'), 1);
+
+  const init = createDefaultPlayerProgress();
+  const evalRes = evaluateRunProgress(
+    init,
+    {
+      mode: 'stage',
+      score: 18500,
+      bestScore: 18500,
+      combo: 55,
+      maxCombo: 55,
+      lives: 3,
+      maxLives: 3,
+      perfectCount: 52,
+      greatCount: 3,
+      goodCount: 0,
+      missCount: 0,
+      whiteTileCount: 0,
+      totalTiles: 55,
+      resolvedTiles: 55,
+      accuracy: 99,
+      stars: 3,
+      progressRatio: 1,
+      endlessLap: 1,
+      speedMultiplier: 1,
+      survivalSec: 26,
+      feverCharge: 50,
+      feverActive: false,
+      feverRemainingSec: 0,
+      feverTriggeredCount: 2,
+      outcome: 'victory',
+    },
+    {
+      stageId: d1.stageId,
+      dailyChallenge: d1,
+      todayKey: '2026-12-02',
+      feverTriggeredInRun: true,
+    },
+  );
+
+  assert.equal(evalRes.dailyCompletedNow, true);
+  assert.equal(evalRes.next.dailyStreak, 1);
+  assert.ok(evalRes.newlyUnlocked.includes('first-clear'));
+  assert.ok(evalRes.newlyUnlocked.includes('full-combo'));
+  assert.ok(evalRes.newlyUnlocked.includes('combo-50'));
+  assert.ok(evalRes.newlyUnlocked.includes('fever-surge'));
+  assert.ok(evalRes.newlyUnlocked.includes('daily-champion'));
+});
+
+test('Test 12: GitHub Releases update checker compares semver and enforces trusted repo URLs', async () => {
+  const {
+    buildUpdateResultFromGithubRelease,
+    compareVersions,
+    isTrustedGithubReleaseUrl,
+  } = await import('../utils/updateChecker');
+
+  assert.ok(compareVersions('1.2.0', '1.0.0') > 0);
+  assert.ok(compareVersions('v1.0.10', '1.0.2') > 0);
+  assert.equal(compareVersions('v1.0.0', '1.0.0'), 0);
+  assert.ok(compareVersions('0.9.9', '1.0.0') < 0);
+
+  assert.equal(
+    isTrustedGithubReleaseUrl('https://github.com/gansxx/RhythmTile/releases/tag/v1.1.0'),
+    true,
+  );
+  assert.equal(isTrustedGithubReleaseUrl('https://evil.example/RhythmTile.apk'), false);
+  assert.equal(isTrustedGithubReleaseUrl('javascript:alert(1)'), false);
+
+  const parsed = buildUpdateResultFromGithubRelease(
+    {
+      tag_name: 'v1.2.0',
+      name: 'v1.2.0 像素风格更新',
+      body: '新增像素皮肤与曲库管理',
+      html_url: 'https://github.com/gansxx/RhythmTile/releases/tag/v1.2.0',
+      assets: [
+        {
+          name: 'RhythmTile-v1.2.0.apk',
+          size: 8_500_000,
+          browser_download_url:
+            'https://github.com/gansxx/RhythmTile/releases/download/v1.2.0/RhythmTile-v1.2.0.apk',
+        },
+      ],
+    },
+    '1.0.0',
+  );
+  assert.equal(parsed.hasUpdate, true);
+  assert.equal(parsed.latestVersion, '1.2.0');
+  assert.equal(parsed.apkAssets.length, 1);
+});
+
+

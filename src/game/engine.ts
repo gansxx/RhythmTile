@@ -18,6 +18,7 @@ export const JUDGMENT_WINDOWS_SEC = {
 } as const;
 
 export const MAX_LIVES = 3;
+export const FEVER_DURATION_SEC = 8.0;
 
 export interface TapOutcome {
   hit: boolean;
@@ -29,6 +30,7 @@ export interface TapOutcome {
   livesRemaining: number;
   triggeredGameOver: boolean;
   timingDeltaMs?: number; // negative = early (偏早), positive = late (偏晚)
+  feverActivatedNow?: boolean;
 }
 
 export interface EngineTickResult {
@@ -69,6 +71,11 @@ export class RhythmGameEngine {
   public endlessLap = 1;
   public currentSpeedFactor = 1.0;
   public survivalSec = 0;
+
+  public feverCharge = 0; // 0..100
+  public feverActive = false;
+  public feverRemainingSec = 0;
+  public feverTriggeredCount = 0;
 
   public outcome: 'playing' | 'victory' | 'gameover' = 'playing';
 
@@ -188,6 +195,9 @@ export class RhythmGameEngine {
       this.combo = 0;
       this.whiteTileCount++;
       this.lastLapDamaged = true;
+      if (!this.feverActive) {
+        this.feverCharge = Math.max(0, this.feverCharge - 25);
+      }
       this.lives = Math.max(0, this.lives - 1);
       const triggeredGameOver = this.lives <= 0;
       if (triggeredGameOver) {
@@ -208,26 +218,42 @@ export class RhythmGameEngine {
 
     let grade: JudgmentGrade;
     let basePoints: number;
+    let feverGain: number;
     if (bestAbsDelta <= JUDGMENT_WINDOWS_SEC.PERFECT) {
       grade = 'PERFECT';
       basePoints = 300;
+      feverGain = 8;
       this.perfectCount++;
     } else if (bestAbsDelta <= JUDGMENT_WINDOWS_SEC.GREAT) {
       grade = 'GREAT';
       basePoints = 200;
+      feverGain = 5;
       this.greatCount++;
     } else {
       grade = 'GOOD';
       basePoints = 120;
+      feverGain = 2;
       this.goodCount++;
     }
 
     this.combo++;
     if (this.combo > this.maxCombo) this.maxCombo = this.combo;
 
+    let feverActivatedNow = false;
+    if (!this.feverActive) {
+      this.feverCharge = Math.min(100, this.feverCharge + feverGain);
+      if (this.feverCharge >= 100) {
+        this.feverActive = true;
+        this.feverRemainingSec = FEVER_DURATION_SEC;
+        this.feverTriggeredCount++;
+        feverActivatedNow = true;
+      }
+    }
+
     const endlessBonusMult = this.mode === 'endless' ? this.currentSpeedFactor : 1.0;
+    const feverMult = this.feverActive ? 2.0 : 1.0;
     const scoreDelta = Math.round(
-      basePoints * this.getComboMultiplier() * endlessBonusMult,
+      basePoints * this.getComboMultiplier() * endlessBonusMult * feverMult,
     );
     this.score += scoreDelta;
     if (this.score > this.bestScore) this.bestScore = this.score;
@@ -254,6 +280,7 @@ export class RhythmGameEngine {
       livesRemaining: this.lives,
       triggeredGameOver: false,
       timingDeltaMs,
+      feverActivatedNow,
     };
   }
 
@@ -365,6 +392,16 @@ export class RhythmGameEngine {
 
     this.survivalSec = Math.max(this.survivalSec, songTimeSec);
 
+    // Update FEVER timer countdown
+    if (this.feverActive && dtSec > 0) {
+      this.feverRemainingSec = Math.max(0, this.feverRemainingSec - dtSec);
+      this.feverCharge = Math.round((this.feverRemainingSec / FEVER_DURATION_SEC) * 100);
+      if (this.feverRemainingSec <= 0) {
+        this.feverActive = false;
+        this.feverCharge = 0;
+      }
+    }
+
     if (this.mode === 'endless') {
       this.ensureEndlessBuffer(songTimeSec);
 
@@ -389,6 +426,7 @@ export class RhythmGameEngine {
     }
 
     // 1. Update active hold tiles
+    const feverMult = this.feverActive ? 2.0 : 1.0;
     for (let lane = 0; lane < 4; lane++) {
       const active = this.heldLaneTile[lane];
       if (!active || !active.holding || active.holdCompleted) continue;
@@ -397,7 +435,7 @@ export class RhythmGameEngine {
       const elapsed = Math.max(0, songTimeSec - active.tile.timeSec);
       active.holdProgress = Math.min(1, elapsed / dur);
 
-      const holdTickPts = Math.round(140 * dtSec * this.getComboMultiplier());
+      const holdTickPts = Math.round(140 * dtSec * this.getComboMultiplier() * feverMult);
       if (holdTickPts > 0) {
         this.score += holdTickPts;
         scoreDelta += holdTickPts;
@@ -408,7 +446,7 @@ export class RhythmGameEngine {
         active.holdCompleted = true;
         active.holding = false;
         this.heldLaneTile[lane] = null;
-        const finishBonus = Math.round(150 * this.getComboMultiplier());
+        const finishBonus = Math.round(150 * this.getComboMultiplier() * feverMult);
         this.score += finishBonus;
         scoreDelta += finishBonus;
         completedHolds.push(active);
@@ -429,6 +467,9 @@ export class RhythmGameEngine {
         this.missCount++;
         this.combo = 0;
         this.lastLapDamaged = true;
+        if (!this.feverActive) {
+          this.feverCharge = Math.max(0, this.feverCharge - 25);
+        }
         this.lives = Math.max(0, this.lives - 1);
         newlyMissed.push(ts);
 
@@ -546,6 +587,10 @@ export class RhythmGameEngine {
       endlessLap: this.endlessLap,
       speedMultiplier: this.currentSpeedFactor,
       survivalSec: Number(Math.max(this.survivalSec, songTimeSec).toFixed(1)),
+      feverCharge: Math.round(this.feverCharge),
+      feverActive: this.feverActive,
+      feverRemainingSec: Number(this.feverRemainingSec.toFixed(1)),
+      feverTriggeredCount: this.feverTriggeredCount,
       outcome: this.outcome,
     };
   }

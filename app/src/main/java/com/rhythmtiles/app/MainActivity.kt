@@ -184,6 +184,18 @@ class MainActivity : AppCompatActivity() {
     private inner class AndroidBridge {
         private val safeRequestIdRegex = Regex("^[A-Za-z0-9_-]{1,64}$")
 
+        private fun dispatchAsyncResult(safeId: String, resultJson: JSONObject) {
+            val quotedId = JSONObject.quote(safeId)
+            val quotedPayload = JSONObject.quote(resultJson.toString())
+            val script =
+                "(window.__rhythmAndroidAsyncCallback || window.__rhythmAndroidLyriaCallback)?.($quotedId, $quotedPayload);"
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    webView.evaluateJavascript(script, null)
+                }
+            }
+        }
+
         @JavascriptInterface
         fun isNativeAndroid(): Boolean = true
 
@@ -222,20 +234,89 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun getOpenAiKeyStatus(): String {
+            val stored = secureKeyStore.hasOpenAiApiKey()
+            return JSONObject()
+                .put("available", true)
+                .put("hasSavedKey", stored)
+                .put("maskedKey", if (stored) secureKeyStore.getMaskedOpenAiApiKey() else "")
+                .put("backend", SecureKeyStore.BACKEND_LABEL)
+                .toString()
+        }
+
+        @JavascriptInterface
+        fun saveOpenAiApiKey(rawKey: String?): String {
+            val saved = secureKeyStore.saveOpenAiApiKey(rawKey.orEmpty())
+            val hasKey = secureKeyStore.hasOpenAiApiKey()
+            return JSONObject()
+                .put("ok", saved)
+                .put("hasSavedKey", hasKey)
+                .put("maskedKey", if (hasKey) secureKeyStore.getMaskedOpenAiApiKey() else "")
+                .put("backend", SecureKeyStore.BACKEND_LABEL)
+                .toString()
+        }
+
+        @JavascriptInterface
+        fun clearOpenAiApiKey(): String {
+            val cleared = secureKeyStore.clearOpenAiApiKey()
+            return JSONObject()
+                .put("ok", cleared)
+                .put("hasSavedKey", false)
+                .put("maskedKey", "")
+                .put("backend", SecureKeyStore.BACKEND_LABEL)
+                .toString()
+        }
+
+        @JavascriptInterface
         fun generateLyriaMusic(requestId: String?, requestJson: String?) {
             val safeId = requestId?.trim().orEmpty()
             if (!safeRequestIdRegex.matches(safeId)) return
-
             nativeLyriaService.generateAsync(requestJson.orEmpty()) { resultJson ->
-                val quotedId = JSONObject.quote(safeId)
-                val quotedPayload = JSONObject.quote(resultJson.toString())
-                val script =
-                    "window.__rhythmAndroidLyriaCallback && window.__rhythmAndroidLyriaCallback($quotedId, $quotedPayload);"
+                dispatchAsyncResult(safeId, resultJson)
+            }
+        }
+
+        @JavascriptInterface
+        fun classifyMusic(requestId: String?, requestJson: String?) {
+            val safeId = requestId?.trim().orEmpty()
+            if (!safeRequestIdRegex.matches(safeId)) return
+            nativeLyriaService.classifyMusicAsync(requestJson.orEmpty()) { resultJson ->
+                dispatchAsyncResult(safeId, resultJson)
+            }
+        }
+
+        @JavascriptInterface
+        fun generateAiSkin(requestId: String?, requestJson: String?) {
+            val safeId = requestId?.trim().orEmpty()
+            if (!safeRequestIdRegex.matches(safeId)) return
+            nativeLyriaService.generateSkinAsync(requestJson.orEmpty()) { resultJson ->
+                dispatchAsyncResult(safeId, resultJson)
+            }
+        }
+
+        @JavascriptInterface
+        fun checkGithubUpdates(requestId: String?) {
+            val safeId = requestId?.trim().orEmpty()
+            if (!safeRequestIdRegex.matches(safeId)) return
+            nativeLyriaService.checkUpdatesAsync { resultJson ->
+                dispatchAsyncResult(safeId, resultJson)
+            }
+        }
+
+        @JavascriptInterface
+        fun openTrustedUrl(rawUrl: String?): Boolean {
+            val target = rawUrl?.trim().orEmpty()
+            if (!target.startsWith("https://github.com/gansxx/RhythmTile/")) return false
+            return try {
+                val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(target))
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
-                        webView.evaluateJavascript(script, null)
+                        startActivity(intent)
                     }
                 }
+                true
+            } catch (_: Exception) {
+                false
             }
         }
     }

@@ -1,69 +1,52 @@
-import type { VisualTheme } from '../game/themes';
+import type { GameSkinPack } from '../game/skinEngine';
 
 interface TitleEmblemProps {
-  theme: VisualTheme;
+  skin: GameSkinPack;
+  compact?: boolean;
 }
 
-export function TitleEmblem({ theme }: TitleEmblemProps) {
-  const strokeMain = theme.isLight ? '#0f223d' : '#f8fafc';
-  const subInk = theme.isLight ? '#334155' : '#cbd5e1';
+export function TitleEmblem({ skin, compact = false }: TitleEmblemProps) {
+  const iconRadius = `${Math.min(12, skin.ui.borderRadiusPx)}px`;
 
   return (
-    <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0">
-      <svg
-        width="48"
-        height="48"
-        viewBox="0 0 48 48"
-        fill="none"
-        aria-hidden="true"
-        className="w-10 h-10 sm:w-12 sm:h-12 shrink-0"
+    <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+      <div
+        className="w-10 h-10 sm:w-11 sm:h-11 shrink-0 overflow-hidden border-solid"
+        style={{
+          borderRadius: iconRadius,
+          borderWidth: `${skin.ui.borderWidthPx}px`,
+          borderColor: skin.ui.accentHex,
+          boxShadow:
+            skin.ui.shadowStyle === 'hard-pixel'
+              ? '3px 3px 0px rgba(0,0,0,0.88)'
+              : '0 4px 12px rgba(0,0,0,0.28)',
+        }}
       >
-        <rect
-          x="3"
-          y="3"
-          width="42"
-          height="42"
-          rx="10"
-          fill={theme.tileFillBottom}
-          stroke={theme.accentHex}
-          strokeWidth="2"
+        <img
+          src="/icon-192.png"
+          alt="音律黑块图标"
+          className="w-full h-full object-cover block"
+          style={{
+            imageRendering: skin.canvas.pixelateCanvas ? 'pixelated' : 'auto',
+          }}
         />
-        {/* 4 vertical piano tile columns inside the crest */}
-        <rect x="9" y="9" width="6" height="30" rx="2" fill="rgba(255,255,255,0.14)" />
-        <rect x="17" y="9" width="6" height="30" rx="2" fill="rgba(255,255,255,0.14)" />
-        <rect x="25" y="9" width="6" height="30" rx="2" fill="rgba(255,255,255,0.14)" />
-        <rect x="33" y="9" width="6" height="30" rx="2" fill="rgba(255,255,255,0.14)" />
-        {/* Rhythmic proportional black/gold note tiles */}
-        <rect x="9" y="13" width="6" height="12" rx="1.5" fill={theme.accentHex} />
-        <rect x="17" y="23" width="6" height="14" rx="1.5" fill="#ffffff" />
-        <rect x="25" y="10" width="6" height="9" rx="1.5" fill="#ffffff" />
-        <rect x="33" y="19" width="6" height="10" rx="1.5" fill={theme.accentHex} />
-        {/* Judgment line */}
-        <line
-          x1="7"
-          y1="33"
-          x2="41"
-          y2="33"
-          stroke={theme.accentHex}
-          strokeWidth="1.5"
-          strokeLinecap="round"
-        />
-      </svg>
+      </div>
 
       <div className="min-w-0">
         <h1
-          className="font-display text-lg sm:text-3xl font-extrabold tracking-tight leading-none whitespace-nowrap"
-          style={{ color: strokeMain }}
+          className="font-display text-lg sm:text-2xl font-extrabold tracking-tight leading-none whitespace-nowrap"
+          style={{ color: skin.ui.textPrimary }}
         >
           音律黑块
         </h1>
-        <p
-          className="text-[11px] sm:text-sm font-medium tracking-wide mt-1 truncate"
-          style={{ color: subInk }}
-        >
-          <span className="hidden sm:inline">Rhythm Tiles · 音乐节拍动态编谱</span>
-          <span className="sm:hidden">Rhythm Tiles</span>
-        </p>
+        {!compact && (
+          <p
+            className="text-[11px] sm:text-xs font-medium tracking-wide mt-1 truncate"
+            style={{ color: skin.ui.textMuted }}
+          >
+            Rhythm Tiles
+          </p>
+        )}
       </div>
     </div>
   );
@@ -77,14 +60,13 @@ interface VitalitySocketProps {
 export function VitalitySocket({ state, accentHex }: VitalitySocketProps) {
   return (
     <svg
-      width="24"
-      height="24"
+      width="22"
+      height="22"
       viewBox="0 0 24 24"
       fill="none"
       aria-hidden="true"
       className="shrink-0"
     >
-      {/* Outer dark silhouette diamond-heart */}
       <path
         d="M12 20.5L4.4 13.1C2.6 11.3 2.6 8.3 4.4 6.5C6.1 4.8 8.9 4.8 10.6 6.5L12 7.9L13.4 6.5C15.1 4.8 17.9 4.8 19.6 6.5C21.4 8.3 21.4 11.3 19.6 13.1L12 20.5Z"
         fill={
