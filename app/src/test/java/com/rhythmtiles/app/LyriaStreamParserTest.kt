@@ -20,8 +20,44 @@ class LyriaStreamParserTest {
     fun resolveAllowedModelEnforcesAllowlistAndDurationMapping() {
         assertEquals("lyria-3-clip-preview", LyriaStreamParser.resolveAllowedModel("", 15))
         assertEquals("lyria-3-clip-preview", LyriaStreamParser.resolveAllowedModel("unknown-model", 30))
-        assertEquals("lyria-3-pro-preview", LyriaStreamParser.resolveAllowedModel("unknown-model", 60))
+        assertEquals("lyria-3.5", LyriaStreamParser.resolveAllowedModel("unknown-model", 90))
+        assertEquals("lyria-3.5", LyriaStreamParser.resolveAllowedModel("lyria-3-clip-preview", 30, hasImages = true))
         assertEquals("lyria-3-pro-preview", LyriaStreamParser.resolveAllowedModel("lyria-3-pro-preview", 30))
+        assertEquals(240, LyriaStreamParser.clampDurationSec(300))
+    }
+
+    @Test
+    fun buildAndParseInteractionsSupportsImagesAndSteps() {
+        val reqBody = LyriaStreamParser.buildInteractionsRequestBody(
+            model = "lyria-3.5",
+            fullPrompt = "Sunset piano",
+            images = listOf(LyriaInputImage("image/jpeg", "YWJj"))
+        )
+        assertTrue(reqBody.contains("\"lyria-3.5\""))
+        assertTrue(reqBody.contains("\"type\":\"image\""))
+
+        val fakeMp3 = byteArrayOf(0x49, 0x44, 0x33, 0x04)
+        val b64 = Base64.getEncoder().encodeToString(fakeMp3)
+        val interactionsJson = """
+            {
+              "steps": [
+                {
+                  "type": "model_output",
+                  "content": [
+                    {"type": "text", "text": "[Chorus]\nShine bright"},
+                    {"type": "audio", "mime_type": "audio/mpeg", "data": "$b64"}
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = LyriaStreamParser.parseInteractionsResponse(interactionsJson) {
+            Base64.getDecoder().decode(it)
+        }
+        assertEquals("audio/mpeg", parsed.mimeType)
+        assertTrue(parsed.lyrics.contains("Shine bright"))
+        assertArrayEquals(fakeMp3, parsed.audioBytes)
     }
 
     @Test

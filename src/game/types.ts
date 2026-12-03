@@ -8,7 +8,19 @@ export type ThemeId =
   | 'crimson-opera'
   | 'aurora-fjord';
 
-export type PlayMode = 'stage' | 'endless';
+export type PlayMode = 'stage' | 'endless' | 'rogue' | 'arcade';
+
+export type EndlessRotationSource =
+  | { type: 'single' }
+  | { type: 'all' }
+  | { type: 'favorites' }
+  | { type: 'folder'; folderId: string };
+
+export type EndlessRotationOrder = 'sequential' | 'shuffle';
+
+export type ArcadeSubMode = 'survival' | 'timed';
+
+export type ArcadeTimedDurationSec = 120 | 180 | 300;
 
 export type GamePhase = 'title' | 'playing' | 'paused' | 'victory' | 'gameover';
 
@@ -177,11 +189,12 @@ export interface StageConfig {
   title: string;
   subtitle: string;
   composerTag: string;
-  source: 'builtin' | 'upload' | 'lyria';
+  source: 'builtin' | 'upload' | 'lyria' | 'arcade';
   difficultyLabel: string;
   targetScore: number;
   starThresholds: [number, number, number];
   themeId: ThemeId;
+  defaultSkinId?: string | null;
   ratioScale: RatioScalePreset;
   bpm: number;
   durationSec: number;
@@ -241,13 +254,18 @@ export interface RunStatsSnapshot {
   feverRemainingSec: number;
   feverTriggeredCount: number;
   outcome: 'victory' | 'gameover' | 'playing';
+  rogueDepth?: number;
+  arcadeBpm?: number;
+  arcadeStyleLabel?: string;
+  arcadeTimeRemainingSec?: number;
+  playlistTrackTitle?: string;
 }
 
 export interface ScoreRecord {
   id: string;
   stageId: string;
   stageTitle: string;
-  source: 'builtin' | 'upload' | 'lyria';
+  source: 'builtin' | 'upload' | 'lyria' | 'arcade';
   mode: PlayMode;
   score: number;
   maxCombo: number;

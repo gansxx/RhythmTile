@@ -19,6 +19,7 @@ const CUSTOM_SKINS_KEY = 'rhythm_tiles_custom_skins_v1';
 const ACTIVE_SKIN_ID_KEY = 'rhythm_tiles_active_skin_id_v1';
 const AI_PROVIDER_PREFS_KEY = 'rhythm_tiles_ai_provider_prefs_v1';
 const PLAYER_PROGRESS_KEY = 'rhythm_tiles_player_progress_v1';
+const ROGUE_BEST_DEPTH_KEY = 'rhythm_tiles_rogue_best_depth_v1';
 const MAX_SCORE_RECORDS = 120;
 
 const DB_NAME = 'rhythm_tiles_offline_db';
@@ -37,6 +38,7 @@ export interface TrackMetaOverride {
   title?: string;
   favorite?: boolean;
   folderIds?: string[];
+  defaultSkinId?: string | null;
   category?: MusicCategoryId;
   categoryConfidence?: number;
   categoryMethod?: 'gemini-decision-1' | 'acoustic-lite' | 'manual';
@@ -326,6 +328,32 @@ export function savePlayerProgress(progress: PlayerProgress): void {
   } catch {
     // Ignore quota errors
   }
+}
+
+export function loadRogueBestDepth(): number {
+  const storage = safeLocalStorage();
+  if (!storage) return 0;
+  try {
+    const raw = storage.getItem(ROGUE_BEST_DEPTH_KEY);
+    const num = raw ? Number(raw) : 0;
+    return Number.isFinite(num) && num > 0 ? Math.floor(num) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function saveRogueBestDepth(depth: number): number {
+  const prev = loadRogueBestDepth();
+  const next = Math.max(prev, Math.max(0, Math.floor(depth)));
+  const storage = safeLocalStorage();
+  if (storage) {
+    try {
+      storage.setItem(ROGUE_BEST_DEPTH_KEY, String(next));
+    } catch {
+      // Ignore quota errors
+    }
+  }
+  return next;
 }
 
 // --- IndexedDB Offline Custom & Remix Track Store ---

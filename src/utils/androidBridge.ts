@@ -35,6 +35,12 @@ interface NativeLyriaBridge {
   generateLyriaMusic?: (requestId: string, requestJson: string) => void;
   classifyMusic?: (requestId: string, requestJson: string) => void;
   generateAiSkin?: (requestId: string, requestJson: string) => void;
+  enhanceMusicPrompt?: (requestId: string, requestJson: string) => void;
+  buildRemixBlueprint?: (requestId: string, requestJson: string) => void;
+  generateRogueIdea?: (requestId: string, requestJson: string) => void;
+  startRealtimeMusic?: (sessionId: string, requestJson: string) => void;
+  sendRealtimeMusicCommand?: (commandJson: string) => void;
+  stopRealtimeMusic?: () => void;
   checkGithubUpdates?: (requestId: string) => void;
   openTrustedUrl?: (url: string) => boolean;
 }
@@ -58,6 +64,21 @@ interface NativeCallbackPayload {
   provider?: AiStyleProvider;
   releaseJson?: string;
   noReleasesYet?: boolean;
+  enhancedPrompt?: string;
+  suggestedTitle?: string;
+  suggestedBpm?: number;
+  remixPrompt?: string;
+  styleSummary?: string;
+  usedAudioAnalysis?: boolean;
+  title?: string;
+  prompt?: string;
+  bpmHint?: number;
+  styleTag?: string;
+}
+
+export interface LyriaImageInput {
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  dataBase64: string;
 }
 
 export interface LyriaGenerationRequest {
@@ -66,6 +87,7 @@ export interface LyriaGenerationRequest {
   bpmHint: number;
   durationSec: AiDurationSec;
   titleHint?: string;
+  images?: LyriaImageInput[];
   userApiKey?: string;
   saveToAndroidKeystore?: boolean;
 }
@@ -120,6 +142,21 @@ export interface GenerateSkinRequest {
   openaiModel: string;
   geminiApiKey?: string;
   openaiApiKey?: string;
+  audioBase64?: string;
+  audioMimeType?: string;
+  musicMeta?: {
+    title?: string;
+    bpm?: number;
+    category?: string;
+    prompt?: string;
+    lyrics?: string;
+  };
+  energySections?: Array<{
+    intensity: string;
+    startRatio: number;
+    endRatio: number;
+    meanEnergy: number;
+  }>;
 }
 
 export interface GenerateSkinResponse {
@@ -128,10 +165,87 @@ export interface GenerateSkinResponse {
   model: string;
 }
 
+export interface EnhancePromptRequest {
+  prompt: string;
+  durationSec: number;
+  bpmHint?: number;
+  withLyrics?: boolean;
+  userApiKey?: string;
+}
+
+export interface EnhancePromptResponse {
+  enhancedPrompt: string;
+  suggestedTitle: string;
+  suggestedBpm: number;
+  model: string;
+}
+
+export interface RemixBlueprintRequest {
+  sourceTitle: string;
+  sourceBpm: number;
+  sourcePrompt?: string;
+  sourceLyrics?: string;
+  remixDirection: string;
+  targetDurationSec: number;
+  audioBase64?: string;
+  audioMimeType?: string;
+  userApiKey?: string;
+}
+
+export interface RemixBlueprintResponse {
+  remixPrompt: string;
+  suggestedTitle: string;
+  suggestedBpm: number;
+  styleSummary: string;
+  usedAudioAnalysis: boolean;
+  model: string;
+}
+
+export interface RogueIdeaRequest {
+  avoidStyles: string;
+  depth: number;
+  userApiKey?: string;
+}
+
+export interface RogueIdeaResponse {
+  title: string;
+  prompt: string;
+  bpmHint: number;
+  styleTag: string;
+  categoryLabel: string;
+}
+
+export interface RealtimeMusicStartParams {
+  weightedPrompts: Array<{ text: string; weight: number }>;
+  config: {
+    bpm: number;
+    density?: number;
+    brightness?: number;
+    temperature?: number;
+  };
+  userApiKey?: string;
+  onReady: () => void;
+  onAudioChunk: (base64Pcm: string, mimeType: string) => void;
+  onError: (message: string) => void;
+  onClose: () => void;
+}
+
+export interface RealtimeMusicSessionHandle {
+  updatePrompts: (weightedPrompts: Array<{ text: string; weight: number }>) => void;
+  updateConfig: (
+    config: { bpm: number; density?: number; brightness?: number; temperature?: number },
+    resetContext: boolean,
+  ) => void;
+  play: () => void;
+  pause: () => void;
+  stop: () => void;
+}
+
 type BridgeWindow = typeof window & {
   RhythmAndroidBridge?: NativeLyriaBridge;
   __rhythmAndroidLyriaCallback?: (requestId: string, payloadJson: string) => void;
   __rhythmAndroidAsyncCallback?: (requestId: string, payloadJson: string) => void;
+  __rhythmAndroidRealtimeEvent?: (sessionId: string, payloadJson: string) => void;
 };
 
 const pendingNativeRequests = new Map<
@@ -411,12 +525,13 @@ export async function requestLyriaMusic(
             bpmHint: req.bpmHint,
             durationSec: req.durationSec,
             titleHint: req.titleHint ?? '',
+            images: req.images ?? [],
             apiKeyOverride: req.userApiKey?.trim() ?? '',
             saveOverrideKey: Boolean(req.saveToAndroidKeystore && req.userApiKey?.trim()),
           }),
         ),
-      190_000,
-      'Google Lyria 生成超时，请尝试选择 15s/30s 短曲或检查网络后重试。',
+      260_000,
+      'Google Lyria 生成超时，请尝试更换提示词或稍后重试。',
     );
 
     if (!nativeResp.ok || !nativeResp.audioUrl) {
@@ -457,6 +572,7 @@ export async function requestLyriaMusic(
       bpmHint: req.bpmHint,
       durationSec: req.durationSec,
       titleHint: req.titleHint,
+      images: req.images,
     }),
   });
 
@@ -594,9 +710,13 @@ export async function generateAiSkinPack(
             openaiModel: req.openaiModel,
             geminiKeyOverride: req.geminiApiKey?.trim() ?? '',
             openaiKeyOverride: req.openaiApiKey?.trim() ?? '',
+            audioBase64: req.audioBase64 ?? '',
+            audioMimeType: req.audioMimeType ?? 'audio/wav',
+            musicMeta: req.musicMeta,
+            energySections: req.energySections,
           }),
         ),
-      60_000,
+      65_000,
       'AI 动态皮肤生成超时，请重试。',
     );
     if (!resp.ok || !resp.skinJson) {
@@ -627,6 +747,10 @@ export async function generateAiSkinPack(
       geminiModel: req.geminiModel,
       openaiBaseUrl: req.openaiBaseUrl,
       openaiModel: req.openaiModel,
+      audioBase64: req.audioBase64,
+      audioMimeType: req.audioMimeType,
+      musicMeta: req.musicMeta,
+      energySections: req.energySections,
     }),
   });
 
@@ -648,6 +772,308 @@ export async function generateAiSkinPack(
     skin: sanitizeGameSkinPack(parsed.data.skin, { author: req.provider }),
     provider: parsed.data.provider ?? req.provider,
     model: parsed.data.model ?? (req.provider === 'openai' ? req.openaiModel : req.geminiModel),
+  };
+}
+
+export async function enhanceMusicPrompt(
+  req: EnhancePromptRequest,
+): Promise<EnhancePromptResponse> {
+  const nativeBridge = getNativeBridge();
+  if (nativeBridge && typeof nativeBridge.enhanceMusicPrompt === 'function') {
+    const resp = await invokeNativeAsync(
+      'enhance',
+      (requestId) =>
+        nativeBridge.enhanceMusicPrompt!(
+          requestId,
+          JSON.stringify({
+            prompt: req.prompt,
+            durationSec: req.durationSec,
+            bpmHint: req.bpmHint ?? 120,
+            withLyrics: Boolean(req.withLyrics),
+            apiKeyOverride: req.userApiKey?.trim() ?? '',
+          }),
+        ),
+      40_000,
+      '提示词增强请求超时，请重试。',
+    );
+    if (!resp.ok || !resp.enhancedPrompt) {
+      throw new Error(resp.error || '提示词增强失败。');
+    }
+    return {
+      enhancedPrompt: resp.enhancedPrompt,
+      suggestedTitle: resp.suggestedTitle ?? '',
+      suggestedBpm: typeof resp.suggestedBpm === 'number' ? resp.suggestedBpm : (req.bpmHint ?? 120),
+      model: resp.model || 'gemini-3.1-flash-lite',
+    };
+  }
+
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (req.userApiKey?.trim()) headers['x-user-gemini-key'] = req.userApiKey.trim();
+
+  const resp = await fetch('/api/ai/enhance-prompt', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      prompt: req.prompt,
+      durationSec: req.durationSec,
+      bpmHint: req.bpmHint,
+      withLyrics: req.withLyrics,
+    }),
+  });
+  const parsed = await parseJsonResponseSafely<EnhancePromptResponse & { error?: string }>(resp);
+  if (!parsed.ok) throw new Error(`提示词增强接口返回异常 (${resp.status})。`);
+  if (!resp.ok || !parsed.data.enhancedPrompt) {
+    throw new Error(parsed.data.error || `提示词增强失败 (${resp.status})`);
+  }
+  return parsed.data;
+}
+
+export async function buildAiRemixBlueprint(
+  req: RemixBlueprintRequest,
+): Promise<RemixBlueprintResponse> {
+  const nativeBridge = getNativeBridge();
+  if (nativeBridge && typeof nativeBridge.buildRemixBlueprint === 'function') {
+    const resp = await invokeNativeAsync(
+      'remixbp',
+      (requestId) =>
+        nativeBridge.buildRemixBlueprint!(
+          requestId,
+          JSON.stringify({
+            sourceTitle: req.sourceTitle,
+            sourceBpm: req.sourceBpm,
+            sourcePrompt: req.sourcePrompt ?? '',
+            sourceLyrics: req.sourceLyrics ?? '',
+            remixDirection: req.remixDirection,
+            targetDurationSec: req.targetDurationSec,
+            audioBase64: req.audioBase64 ?? '',
+            audioMimeType: req.audioMimeType ?? 'audio/wav',
+            apiKeyOverride: req.userApiKey?.trim() ?? '',
+          }),
+        ),
+      55_000,
+      'AI 听音 Remix 分析超时，请重试。',
+    );
+    if (!resp.ok || !resp.remixPrompt) {
+      throw new Error(resp.error || 'AI 听音 Remix 分析失败。');
+    }
+    return {
+      remixPrompt: resp.remixPrompt,
+      suggestedTitle: resp.suggestedTitle || `${req.sourceTitle} · AI Remix`,
+      suggestedBpm: typeof resp.suggestedBpm === 'number' ? resp.suggestedBpm : req.sourceBpm,
+      styleSummary: resp.styleSummary || 'AI 听音重编',
+      usedAudioAnalysis: Boolean(resp.usedAudioAnalysis),
+      model: resp.model || 'gemini-3.5-flash-lite',
+    };
+  }
+
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (req.userApiKey?.trim()) headers['x-user-gemini-key'] = req.userApiKey.trim();
+
+  const resp = await fetch('/api/ai/remix-blueprint', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      sourceTitle: req.sourceTitle,
+      sourceBpm: req.sourceBpm,
+      sourcePrompt: req.sourcePrompt,
+      sourceLyrics: req.sourceLyrics,
+      remixDirection: req.remixDirection,
+      targetDurationSec: req.targetDurationSec,
+      audioBase64: req.audioBase64,
+      audioMimeType: req.audioMimeType,
+    }),
+  });
+  const parsed = await parseJsonResponseSafely<RemixBlueprintResponse & { error?: string }>(resp);
+  if (!parsed.ok) throw new Error(`AI Remix 接口返回异常 (${resp.status})。`);
+  if (!resp.ok || !parsed.data.remixPrompt) {
+    throw new Error(parsed.data.error || `AI Remix 分析失败 (${resp.status})`);
+  }
+  return parsed.data;
+}
+
+export async function generateRogueStyleIdea(
+  req: RogueIdeaRequest,
+): Promise<RogueIdeaResponse> {
+  const nativeBridge = getNativeBridge();
+  if (nativeBridge && typeof nativeBridge.generateRogueIdea === 'function') {
+    const resp = await invokeNativeAsync(
+      'rogueidea',
+      (requestId) =>
+        nativeBridge.generateRogueIdea!(
+          requestId,
+          JSON.stringify({
+            avoidStyles: req.avoidStyles,
+            depth: req.depth,
+            apiKeyOverride: req.userApiKey?.trim() ?? '',
+          }),
+        ),
+      35_000,
+      '生成 Rogue 新风格超时。',
+    );
+    if (!resp.ok || !resp.prompt) {
+      throw new Error(resp.error || '生成 Rogue 新风格失败。');
+    }
+    return {
+      title: resp.title || '幻境变奏曲',
+      prompt: resp.prompt,
+      bpmHint: typeof resp.bpmHint === 'number' ? resp.bpmHint : 138,
+      styleTag: resp.styleTag || '新风探索',
+      categoryLabel: resp.categoryLabel || '电子疾速',
+    };
+  }
+
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (req.userApiKey?.trim()) headers['x-user-gemini-key'] = req.userApiKey.trim();
+
+  const resp = await fetch('/api/ai/rogue-idea', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ avoidStyles: req.avoidStyles, depth: req.depth }),
+  });
+  const parsed = await parseJsonResponseSafely<RogueIdeaResponse & { error?: string }>(resp);
+  if (!parsed.ok) throw new Error(`Rogue 创意接口异常 (${resp.status})。`);
+  if (!resp.ok || !parsed.data.prompt) {
+    throw new Error(parsed.data.error || `生成 Rogue 风格失败 (${resp.status})`);
+  }
+  return parsed.data;
+}
+
+export function createRealtimeMusicBridge(
+  params: RealtimeMusicStartParams,
+): RealtimeMusicSessionHandle {
+  const nativeBridge = getNativeBridge();
+  const win = getBridgeWindow();
+
+  if (nativeBridge && typeof nativeBridge.startRealtimeMusic === 'function' && win) {
+    const sessionId = `rt_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
+    let stopped = false;
+
+    win.__rhythmAndroidRealtimeEvent = (sid: string, payloadJson: string) => {
+      if (sid !== sessionId || stopped) return;
+      try {
+        const ev = JSON.parse(payloadJson) as {
+          type?: string;
+          data?: string;
+          mimeType?: string;
+          error?: string;
+        };
+        if (ev.type === 'ready') params.onReady();
+        else if (ev.type === 'audio' && ev.data) {
+          params.onAudioChunk(ev.data, ev.mimeType || 'audio/l16;rate=48000;channels=2');
+        } else if (ev.type === 'error') {
+          params.onError(ev.error || 'Lyria RealTime 流错误');
+        } else if (ev.type === 'closed') {
+          params.onClose();
+        }
+      } catch {
+        // Ignore malformed native event
+      }
+    };
+
+    nativeBridge.startRealtimeMusic(
+      sessionId,
+      JSON.stringify({
+        weightedPrompts: params.weightedPrompts,
+        config: params.config,
+        apiKeyOverride: params.userApiKey?.trim() ?? '',
+      }),
+    );
+
+    return {
+      updatePrompts: (weightedPrompts) => {
+        if (stopped) return;
+        nativeBridge.sendRealtimeMusicCommand?.(
+          JSON.stringify({ type: 'prompts', weightedPrompts }),
+        );
+      },
+      updateConfig: (config, resetContext) => {
+        if (stopped) return;
+        nativeBridge.sendRealtimeMusicCommand?.(
+          JSON.stringify({ type: 'config', config, resetContext }),
+        );
+      },
+      play: () => {
+        if (!stopped) nativeBridge.sendRealtimeMusicCommand?.(JSON.stringify({ type: 'play' }));
+      },
+      pause: () => {
+        if (!stopped) nativeBridge.sendRealtimeMusicCommand?.(JSON.stringify({ type: 'pause' }));
+      },
+      stop: () => {
+        if (stopped) return;
+        stopped = true;
+        nativeBridge.stopRealtimeMusic?.();
+      },
+    };
+  }
+
+  // Web WebSocket proxy (/ws/lyria-realtime)
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${proto}//${window.location.host}/ws/lyria-realtime`);
+  let stopped = false;
+
+  ws.onopen = () => {
+    if (stopped) return;
+    ws.send(
+      JSON.stringify({
+        type: 'start',
+        apiKey: params.userApiKey?.trim() || undefined,
+        weightedPrompts: params.weightedPrompts,
+        config: params.config,
+      }),
+    );
+  };
+
+  ws.onmessage = (event) => {
+    if (stopped) return;
+    try {
+      const ev = JSON.parse(String(event.data)) as {
+        type?: string;
+        data?: string;
+        mimeType?: string;
+        error?: string;
+      };
+      if (ev.type === 'ready') params.onReady();
+      else if (ev.type === 'audio' && ev.data) {
+        params.onAudioChunk(ev.data, ev.mimeType || 'audio/l16;rate=48000;channels=2');
+      } else if (ev.type === 'error') {
+        params.onError(ev.error || 'Lyria RealTime 流错误');
+      } else if (ev.type === 'closed') {
+        params.onClose();
+      }
+    } catch {
+      // Ignore malformed frame
+    }
+  };
+
+  ws.onerror = () => {
+    if (!stopped) params.onError('无法建立 Lyria RealTime WebSocket 连接，请检查服务端是否运行。');
+  };
+
+  ws.onclose = () => {
+    if (!stopped) params.onClose();
+  };
+
+  const sendJson = (obj: Record<string, unknown>) => {
+    if (!stopped && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(obj));
+    }
+  };
+
+  return {
+    updatePrompts: (weightedPrompts) => sendJson({ type: 'prompts', weightedPrompts }),
+    updateConfig: (config, resetContext) => sendJson({ type: 'config', config, resetContext }),
+    play: () => sendJson({ type: 'play' }),
+    pause: () => sendJson({ type: 'pause' }),
+    stop: () => {
+      if (stopped) return;
+      stopped = true;
+      sendJson({ type: 'stop' });
+      try {
+        ws.close();
+      } catch {
+        // Ignore close errors
+      }
+    },
   };
 }
 

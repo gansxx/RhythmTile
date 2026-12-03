@@ -15,13 +15,36 @@ import { SettingsView } from './components/SettingsView';
 import { StatusModal } from './components/StatusModal';
 import { TitleOverlay } from './components/TitleOverlay';
 import {
+  ArcadeDynamicDirector,
+  decodePcm16Chunk,
+  LiveChunkOnsetDetector,
+  parsePcmSampleRateFromMime,
+} from './game/arcadeRealtimeEngine';
+import { generateRandomAiMusicIdea } from './game/aiPromptLibrary';
+import { analyzeAudioBuffer } from './game/audioAnalyzer';
+import {
   evaluateRunProgress,
   getDailyChallenge,
   getTodayDateKey,
 } from './game/engagement';
 import { MAX_LIVES, RhythmGameEngine } from './game/engine';
-import { classifyMusicLightweight } from './game/musicTaxonomy';
+import { classifyMusicLightweight, MUSIC_CATEGORY_MAP } from './game/musicTaxonomy';
+import {
+  buildFullTrackPool,
+  pickNextEndlessTrack,
+  pickRandomStagesFromAll,
+  resolveEndlessPlaylist,
+} from './game/playlistUtils';
 import { generateProportionalChart } from './game/rhythmGenerator';
+import {
+  advanceAfterRogueStageClear,
+  applyGeneratedRogueBranchStage,
+  buildContinueHarderPrompt,
+  createInitialRogueRun,
+  finalizeRogueGameOver,
+  type RogueBranchChoice,
+  type RogueRunState,
+} from './game/rogueMode';
 import {
   applySkinCssVariables,
   buildSkinFromVisualTheme,
@@ -39,6 +62,10 @@ import type {
   AchievementId,
   AiStyleProviderPrefs,
   AppTabId,
+  ArcadeSubMode,
+  ArcadeTimedDurationSec,
+  EndlessRotationOrder,
+  EndlessRotationSource,
   GamePhase,
   MusicCategoryId,
   MusicFolder,
@@ -51,10 +78,16 @@ import type {
   ThemeId,
 } from './game/types';
 import {
+  classifyMusicWithDecisionModel,
+  createRealtimeMusicBridge,
   fetchBackendHealth,
+  generateAiSkinPack,
+  generateRogueStyleIdea,
   getAndroidKeyStatus,
   getAndroidOpenAiKeyStatus,
+  requestLyriaMusic,
   type AndroidKeyStatus,
+  type RealtimeMusicSessionHandle,
 } from './utils/androidBridge';
 import { audioPlayer } from './utils/audioPlayer';
 import {
@@ -69,6 +102,7 @@ import {
   loadMusicFolders,
   loadPersistedCustomTracks,
   loadPlayerProgress,
+  loadRogueBestDepth,
   loadScoreRecords,
   loadTrackMetaOverrides,
   saveActiveSkinId,
@@ -78,6 +112,7 @@ import {
   saveMusicFolders,
   savePersistedCustomTrack,
   savePlayerProgress,
+  saveRogueBestDepth,
   saveTrackMetaOverrides,
   triggerFileDownload,
   updatePersistedCustomTrackMeta,
@@ -135,14 +170,32 @@ function enrichBuiltinStage(
     title: ov?.title || stage.title,
     favorite: ov?.favorite ?? stage.favorite ?? false,
     folderIds: ov?.folderIds ?? stage.folderIds ?? [],
+    defaultSkinId: ov?.defaultSkinId !== undefined ? ov.defaultSkinId : stage.defaultSkinId,
     category: ov?.category ?? stage.category ?? autoCat.category,
     categoryConfidence: ov?.categoryConfidence ?? stage.categoryConfidence ?? autoCat.confidence,
     categoryMethod: ov?.categoryMethod ?? stage.categoryMethod ?? autoCat.method,
   };
 }
 
+function resolveSkinPackById(
+  skinId: string | null | undefined,
+  customSkins: GameSkinPack[],
+  fallbackTheme: typeof VISUAL_THEMES['ink-nocturne'],
+): GameSkinPack {
+  if (skinId) {
+    const sampleHit = SAMPLE_SKIN_PACKS.find((s) => s.id === skinId);
+    if (sampleHit) return sampleHit;
+    const customHit = customSkins.find((s) => s.id === skinId);
+    if (customHit) return customHit;
+    if (skinId.startsWith('theme-')) {
+      const tId = skinId.slice('theme-'.length) as ThemeId;
+      if (VISUAL_THEMES[tId]) return buildSkinFromVisualTheme(VISUAL_THEMES[tId]);
+    }
+  }
+  return buildSkinFromVisualTheme(fallbackTheme);
+}
+
 export default function App() {
-  const [lineupSeed, setLineupSeed] = useState<number>(20261129);
   const [ratioScale, setRatioScale] = useState<RatioScalePreset>(1.0);
   const [playMode, setPlayMode] = useState<PlayMode>('stage');
   const [activeTab, setActiveTab] = useState<AppTabId>('play');
@@ -154,13 +207,35 @@ export default function App() {
 
   const [stages, setStages] = useState<StageConfig[]>(() => {
     const ov = loadTrackMetaOverrides();
-    return pickDefaultThreeStages(20261129, 1.0).map((st) => enrichBuiltinStage(st, ov));
+    const initialThree = pickDefaultThreeStages(20261129, 1.0);
+    const full = buildFullTrackPool(initialThree, 1.0);
+    return full.map((st) => enrichBuiltinStage(st, ov));
   });
   const [selectedStageId, setSelectedStageId] = useState<string>(
     () => stages[0]?.id ?? '',
   );
   const [phase, setPhase] = useState<GamePhase>('title');
   const [muted, setMuted] = useState<boolean>(false);
+
+  // Endless Playlist Rotation state
+  const [endlessSource, setEndlessSource] = useState<EndlessRotationSource>({ type: 'single' });
+  const [endlessOrder, setEndlessOrder] = useState<EndlessRotationOrder>('sequential');
+
+  // Rogue Mode state
+  const [rogueBestDepth, setRogueBestDepth] = useState<number>(() => loadRogueBestDepth());
+  const [rogueState, setRogueState] = useState<RogueRunState | null>(null);
+  const [rogueGeneratingBranch, setRogueGeneratingBranch] = useState<boolean>(false);
+  const [rogueBranchNote, setRogueBranchNote] = useState<string | null>(null);
+  const [rogueBranchError, setRogueBranchError] = useState<string | null>(null);
+
+  // Arcade RealTime Mode state
+  const [arcadeSubMode, setArcadeSubMode] = useState<ArcadeSubMode>('survival');
+  const [arcadeTimedSec, setArcadeTimedSec] = useState<ArcadeTimedDurationSec>(180);
+  const [arcadeStyleId, setArcadeStyleId] = useState<string>('random');
+  const [arcadeConnecting, setArcadeConnecting] = useState<boolean>(false);
+  const [arcadeError, setArcadeError] = useState<string | null>(null);
+  const [arcadeSavedTrackTitle, setArcadeSavedTrackTitle] = useState<string | null>(null);
+  const [arcadeLiveStage, setArcadeLiveStage] = useState<StageConfig | null>(null);
 
   // Scores, progress & engagement
   const [stageBestScores, setStageBestScores] = useState<Record<string, number>>(() =>
@@ -183,11 +258,12 @@ export default function App() {
   // Music library folders
   const [folders, setFolders] = useState<MusicFolder[]>(() => loadMusicFolders());
 
-  // Dynamic AI Skins
+  // Dynamic AI Skins (global preference + live display override from track defaultSkinId)
   const [customSkins, setCustomSkins] = useState<GameSkinPack[]>(() => loadCustomSkins());
-  const [activeSkinId, setActiveSkinId] = useState<string | null>(() => loadActiveSkinId());
+  const [globalSkinId, setGlobalSkinId] = useState<string | null>(() => loadActiveSkinId());
+  const [displaySkinId, setDisplaySkinId] = useState<string | null>(() => loadActiveSkinId());
 
-  // AI Provider Prefs (non-secret) & Ephemeral Web Keys (in-memory only!)
+  // AI Provider Prefs & Ephemeral Web Keys
   const [aiProviderPrefs, setAiProviderPrefs] = useState<AiStyleProviderPrefs>(() =>
     loadAiProviderPrefs(),
   );
@@ -220,6 +296,22 @@ export default function App() {
   const customAudioBytesRef = useRef<Map<string, ArrayBuffer>>(new Map());
   const customAudioMimeRef = useRef<Map<string, string>>(new Map());
   const activeLaunchTokenRef = useRef<number>(0);
+
+  // Endless Playlist runtime refs
+  const endlessPlaylistRef = useRef<StageConfig[]>([]);
+  const endlessActiveTrackIdRef = useRef<string>('');
+  const endlessPendingQueueRef = useRef<
+    Array<{ lapNumber: number; stage: StageConfig; audioBuffer: AudioBuffer | null }>
+  >([]);
+  const endlessSwitchedLapRef = useRef<number>(1);
+
+  // Arcade RealTime runtime refs
+  const realtimeSessionRef = useRef<RealtimeMusicSessionHandle | null>(null);
+  const arcadeDirectorRef = useRef<ArcadeDynamicDirector | null>(null);
+  const arcadeOnsetRef = useRef<LiveChunkOnsetDetector | null>(null);
+  const arcadeSteerTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const arcadeStyleLabelRef = useRef<string>('实时街机流');
+
   const hudBridgeRef = useRef<HudBridgeRef>({
     progressBarEl: null,
     feverBarEl: null,
@@ -231,7 +323,6 @@ export default function App() {
     kickerTextEl: null,
   });
 
-  // Check backend health once on mount
   useEffect(() => {
     void fetchBackendHealth().then((info) => {
       setEnvGeminiConfigured(info.envKeyConfigured);
@@ -239,7 +330,7 @@ export default function App() {
     });
   }, []);
 
-  // Restore offline-persisted custom, Lyria, and Remix tracks from IndexedDB
+  // Restore offline-persisted custom, Lyria, Arcade, and Remix tracks from IndexedDB
   useEffect(() => {
     let cancelled = false;
     void loadPersistedCustomTracks().then((persisted) => {
@@ -289,30 +380,29 @@ export default function App() {
     };
   }, []);
 
-  const selectedStage = useMemo(
-    () => stages.find((s) => s.id === selectedStageId) ?? stages[0],
-    [stages, selectedStageId],
-  );
+  const selectedStage = useMemo(() => {
+    if (playMode === 'arcade' && arcadeLiveStage && phase !== 'title') {
+      return arcadeLiveStage;
+    }
+    return stages.find((s) => s.id === selectedStageId) ?? stages[0];
+  }, [playMode, arcadeLiveStage, phase, stages, selectedStageId]);
 
   const activeTheme =
     VISUAL_THEMES[selectedStage.themeId] ?? VISUAL_THEMES['ink-nocturne'];
 
-  // Resolve Active Dynamic Skin Pack (sample skin OR custom AI skin OR theme-derived skin)
-  const activeSkin: GameSkinPack = useMemo(() => {
-    if (activeSkinId) {
-      const sampleHit = SAMPLE_SKIN_PACKS.find((s) => s.id === activeSkinId);
-      if (sampleHit) return sampleHit;
-      const customHit = customSkins.find((s) => s.id === activeSkinId);
-      if (customHit) return customHit;
-      if (activeSkinId.startsWith('theme-')) {
-        const tId = activeSkinId.slice('theme-'.length) as ThemeId;
-        if (VISUAL_THEMES[tId]) return buildSkinFromVisualTheme(VISUAL_THEMES[tId]);
-      }
-    }
-    return buildSkinFromVisualTheme(activeTheme);
-  }, [activeSkinId, customSkins, activeTheme]);
+  // Sync displaySkinId automatically whenever the selected track or its defaultSkinId changes
+  useEffect(() => {
+    if (playMode === 'arcade' && phase !== 'title') return;
+    const trackSkin = selectedStage?.defaultSkinId;
+    setDisplaySkinId(trackSkin ?? globalSkinId);
+  }, [selectedStage?.id, selectedStage?.defaultSkinId, globalSkinId, playMode, phase]);
 
-  // Apply declarative skin CSS custom properties & structural data attributes to :root
+  // Resolve Active Dynamic Skin Pack
+  const activeSkin: GameSkinPack = useMemo(
+    () => resolveSkinPackById(displaySkinId, customSkins, activeTheme),
+    [displaySkinId, customSkins, activeTheme],
+  );
+
   useEffect(() => {
     applySkinCssVariables(activeSkin);
   }, [activeSkin]);
@@ -344,14 +434,59 @@ export default function App() {
     });
   }, []);
 
-  // Launch a given stage immediately
+  const resolveStageAudioBuffer = useCallback(async (stage: StageConfig): Promise<AudioBuffer | null> => {
+    const audioKey = stage.id;
+    const fallbackSourceKey = stage.remixOfId;
+    const cached =
+      customAudioBuffersRef.current.get(audioKey) ??
+      (fallbackSourceKey ? customAudioBuffersRef.current.get(fallbackSourceKey) : undefined) ??
+      (stage.synthTrackId ? audioPlayer.getOrBuildBuiltinBuffer(stage.synthTrackId) : null);
+    if (cached) return cached;
+
+    let rawBytes =
+      customAudioBytesRef.current.get(audioKey) ??
+      (fallbackSourceKey ? customAudioBytesRef.current.get(fallbackSourceKey) : undefined);
+
+    if ((!rawBytes || rawBytes.byteLength === 0)) {
+      const persisted = await getPersistedCustomTrack(audioKey);
+      if (persisted?.audioBytes && persisted.audioBytes.byteLength > 0) {
+        rawBytes = persisted.audioBytes;
+        customAudioBytesRef.current.set(audioKey, rawBytes);
+      }
+    }
+
+    if (rawBytes && rawBytes.byteLength > 0) {
+      const decoded = await audioPlayer.decodeArrayBuffer(rawBytes.slice(0));
+      customAudioBuffersRef.current.set(audioKey, decoded.audioBuffer);
+      return decoded.audioBuffer;
+    }
+    return null;
+  }, []);
+
+  // Cleanup helper for Arcade RealTime session
+  const cleanupArcadeRealtime = useCallback(() => {
+    if (arcadeSteerTimerRef.current) {
+      clearInterval(arcadeSteerTimerRef.current);
+      arcadeSteerTimerRef.current = null;
+    }
+    if (realtimeSessionRef.current) {
+      realtimeSessionRef.current.stop();
+      realtimeSessionRef.current = null;
+    }
+    arcadeDirectorRef.current = null;
+    arcadeOnsetRef.current = null;
+  }, []);
+
+  // Launch a given stage immediately (Stage, Endless, or Rogue)
   const launchStage = useCallback(
     (
       targetStage: StageConfig,
       predecodedBuffer?: AudioBuffer,
       modeOverride?: PlayMode,
+      extraOpts?: { initialLives?: number; rogueDepth?: number },
     ) => {
       if (!targetStage.chart) return;
+      cleanupArcadeRealtime();
 
       if (document.activeElement instanceof HTMLElement) {
         document.activeElement.blur();
@@ -361,6 +496,20 @@ export default function App() {
       const bestMap = mode === 'endless' ? endlessBestScores : stageBestScores;
       const prevBest = bestMap[targetStage.id] ?? 0;
 
+      // Setup Endless playlist rotation if active and source !== 'single'
+      const playlist =
+        mode === 'endless' && endlessSource.type !== 'single'
+          ? resolveEndlessPlaylist(stages, endlessSource, targetStage)
+          : [];
+      const playlistEnabled = mode === 'endless' && playlist.length > 1;
+      endlessPlaylistRef.current = playlist;
+      endlessActiveTrackIdRef.current = targetStage.id;
+      endlessPendingQueueRef.current = [];
+      endlessSwitchedLapRef.current = 1;
+
+      // Ensure track-specific default skin applies on launch
+      setDisplaySkinId(targetStage.defaultSkinId ?? globalSkinId);
+
       const engine = new RhythmGameEngine(
         targetStage.chart,
         targetStage.starThresholds,
@@ -369,6 +518,10 @@ export default function App() {
           mode,
           analysis: targetStage.analysis,
           ratioScale: targetStage.ratioScale,
+          initialLives: extraOpts?.initialLives,
+          rogueDepth: extraOpts?.rogueDepth,
+          endlessPlaylistEnabled: playlistEnabled,
+          initialTrackTitle: targetStage.title,
         },
       );
       engineRef.current = engine;
@@ -378,9 +531,10 @@ export default function App() {
       setLastRunWasNewBest(false);
       setNewlyUnlockedAchievements([]);
       setDailyCompletedNow(false);
+      setArcadeSavedTrackTitle(null);
       setHudSnapshot(initSnap);
       setActiveModuleName(
-        targetStage.chart.modules[0]?.name ?? '模块 1 · 节奏启程',
+        engine.modules[0]?.name ?? '模块 1 · 节奏启程',
       );
       setRunSessionId((id) => id + 1);
 
@@ -388,7 +542,7 @@ export default function App() {
       setHistoryOpen(false);
       setPhase('playing');
 
-      const loopAudio = mode === 'endless';
+      const loopAudio = mode === 'endless' && !playlistEnabled;
       try {
         const audioKey = targetStage.id;
         const fallbackSourceKey = targetStage.remixOfId;
@@ -416,16 +570,327 @@ export default function App() {
                 }
               })
               .catch(() => {
-                // Canvas still runs smoothly if decoding is blocked
+                // Canvas continues smoothly if decoding fails
               });
           }
         }
       } catch {
-        // Canvas still runs smoothly even if browser audio context awaits gesture
+        // Canvas continues smoothly
       }
     },
-    [playMode, endlessBestScores, stageBestScores],
+    [
+      cleanupArcadeRealtime,
+      playMode,
+      endlessBestScores,
+      stageBestScores,
+      endlessSource,
+      stages,
+      globalSkinId,
+    ],
   );
+
+  // Endless Playlist Seamless Next Track Request from Canvas Tick
+  const handleRequestNextPlaylistTrack = useCallback(
+    (lapNumber: number) => {
+      const engine = engineRef.current;
+      if (!engine || engine.mode !== 'endless') return;
+      const playlist = endlessPlaylistRef.current;
+      if (playlist.length <= 1) return;
+
+      const nextStage = pickNextEndlessTrack(
+        playlist,
+        endlessActiveTrackIdRef.current,
+        endlessOrder,
+      );
+      if (!nextStage || !nextStage.chart) return;
+
+      endlessActiveTrackIdRef.current = nextStage.id;
+      engine.appendPlaylistTrackChart(nextStage.chart, nextStage.title, nextStage.bpm);
+
+      void resolveStageAudioBuffer(nextStage).then((buf) => {
+        endlessPendingQueueRef.current.push({
+          lapNumber,
+          stage: nextStage,
+          audioBuffer: buf,
+        });
+      });
+    },
+    [endlessOrder, resolveStageAudioBuffer],
+  );
+
+  // Start Rogue Mode (3 initial local random tracks -> infinite AI branches)
+  const startRogueRun = useCallback(() => {
+    const initialRun = createInitialRogueRun(stages, rogueBestDepth);
+    if (!initialRun.currentStage) return;
+    setRogueState(initialRun);
+    setRogueBranchError(null);
+    setRogueBranchNote(null);
+    setRogueGeneratingBranch(false);
+    setSelectedStageId(initialRun.currentStage.id);
+    launchStage(initialRun.currentStage, undefined, 'rogue', {
+      initialLives: MAX_LIVES,
+      rogueDepth: 1,
+    });
+  }, [stages, rogueBestDepth, launchStage]);
+
+  // Start Arcade RealTime Mode (Lyria RealTime WebSocket streaming)
+  const startArcadeRealtimeRun = useCallback(() => {
+    cleanupArcadeRealtime();
+    setArcadeError(null);
+    setArcadeSavedTrackTitle(null);
+    setArcadeConnecting(true);
+
+    const director = new ArcadeDynamicDirector(arcadeStyleId);
+    const onsetDetector = new LiveChunkOnsetDetector();
+    arcadeDirectorRef.current = director;
+    arcadeOnsetRef.current = onsetDetector;
+    arcadeStyleLabelRef.current = director.state.styleLabel;
+
+    const liveStage: StageConfig = {
+      id: `arcade-live-${Date.now()}`,
+      stageNumber: stages.length + 1,
+      title: `街机实时 · ${director.state.styleLabel}`,
+      subtitle: 'Lyria RealTime 实时生成',
+      composerTag: 'Lyria RealTime',
+      source: 'arcade',
+      difficultyLabel: arcadeSubMode === 'timed' ? `限时 ${arcadeTimedSec / 60} 分钟` : '生存街机',
+      targetScore: 10000,
+      starThresholds: [3000, 8000, 15000],
+      themeId: 'obsidian-pulse',
+      ratioScale: 1.0,
+      bpm: director.state.bpm,
+      durationSec: arcadeSubMode === 'timed' ? arcadeTimedSec : 3600,
+      chart: {
+        bpm: director.state.bpm,
+        beatDurationSec: 60 / director.state.bpm,
+        durationSec: arcadeSubMode === 'timed' ? arcadeTimedSec : 3600,
+        leadInSec: 1.8,
+        scrollSeconds: 1.45,
+        tiles: [],
+        modules: [
+          {
+            index: 0,
+            name: `${director.state.styleLabel} · ${director.state.bpm} BPM`,
+            intensity: 'groove',
+            startSec: 0,
+            endSec: 9999,
+            dominantRatios: ['1/2', '1'],
+            ratioSignatureLabel: '实时流式节拍',
+            tileCount: 0,
+            meanEnergy: 0.7,
+            speedMultiplier: 1.0,
+            onsetFrequencyHz: 2.0,
+            tilesPerSecond: 2.0,
+          },
+        ],
+        metrics: {
+          baseBpm: director.state.bpm,
+          beatDurationSec: 60 / director.state.bpm,
+          beatFrequencyHz: director.state.bpm / 60,
+          onsetFrequencyHz: 2.0,
+          ratioScale: 1.0,
+          totalTiles: 0,
+          holdTileCount: 0,
+          chordPairCount: 0,
+          ratioHistogram: { '1/4': 0, '1/3': 0, '1/2': 0, '2/3': 0, '1': 0, '3/2': 0, '2': 0 },
+          uniqueRatiosUsed: 1,
+          averageTilesPerBeat: 1,
+          maxTilesPerSecond: 3,
+          nonUniformityScore: 0.5,
+          beatLockRatio: 1,
+        },
+        suggestedThemeId: 'obsidian-pulse',
+      },
+    };
+
+    setArcadeLiveStage(liveStage);
+
+    const handle = createRealtimeMusicBridge({
+      weightedPrompts: director.state.prompts,
+      config: {
+        bpm: director.state.bpm,
+        density: director.state.density,
+        brightness: director.state.brightness,
+        temperature: 1.0,
+      },
+      userApiKey: sessionGeminiKey,
+      onReady: () => {
+        setArcadeConnecting(false);
+        audioPlayer.startLiveStream(1.8);
+
+        const engine = new RhythmGameEngine(
+          liveStage.chart!,
+          liveStage.starThresholds,
+          0,
+          {
+            mode: 'arcade',
+            arcadeTimedLimitSec: arcadeSubMode === 'timed' ? arcadeTimedSec : undefined,
+            arcadeInitialBpm: director.state.bpm,
+            arcadeInitialStyleLabel: director.state.styleLabel,
+          },
+        );
+        engine.setLiveSpeedFactor(director.state.speedMultiplier);
+        engineRef.current = engine;
+
+        setLastRunWasNewBest(false);
+        setNewlyUnlockedAchievements([]);
+        setDailyCompletedNow(false);
+        setHudSnapshot(engine.getSnapshot(0));
+        setActiveModuleName(`${director.state.styleLabel} · ${director.state.bpm} BPM`);
+        setRunSessionId((id) => id + 1);
+        document.body.dataset.state = 'playing';
+        setPhase('playing');
+
+        let elapsedWaveSec = 0;
+        arcadeSteerTimerRef.current = setInterval(() => {
+          const eng = engineRef.current;
+          const dir = arcadeDirectorRef.current;
+          const sess = realtimeSessionRef.current;
+          if (!eng || !dir || !sess || eng.outcome !== 'playing') return;
+
+          elapsedWaveSec += 1;
+          if (elapsedWaveSec >= dir.state.nextSwitchInSec) {
+            elapsedWaveSec = 0;
+            const { state: nextDirState, needsResetContext } = dir.stepNextWave();
+            arcadeStyleLabelRef.current = nextDirState.styleLabel;
+            eng.setLiveSpeedFactor(nextDirState.speedMultiplier);
+            sess.updatePrompts(nextDirState.prompts);
+            sess.updateConfig(
+              {
+                bpm: nextDirState.bpm,
+                density: nextDirState.density,
+                brightness: nextDirState.brightness,
+                temperature: 1.0,
+              },
+              needsResetContext,
+            );
+          }
+        }, 1000);
+      },
+      onAudioChunk: (base64Pcm, mimeType) => {
+        const eng = engineRef.current;
+        const dir = arcadeDirectorRef.current;
+        const detector = arcadeOnsetRef.current;
+        if (!eng || !dir || !detector || eng.outcome !== 'playing') return;
+
+        const sampleRate = parsePcmSampleRateFromMime(mimeType);
+        const channels = /channels=1\b/i.test(mimeType) ? 1 : 2;
+        const { left, right, mono } = decodePcm16Chunk(base64Pcm, channels);
+        const { chunkStartSongTimeSec } = audioPlayer.enqueueLivePcmChunk(
+          left,
+          right,
+          mono,
+          sampleRate,
+        );
+        const newTiles = detector.extractTilesFromChunk(
+          mono,
+          sampleRate,
+          chunkStartSongTimeSec,
+          dir.state.bpm,
+        );
+        eng.appendLiveTiles(newTiles, dir.state.styleLabel, dir.state.bpm);
+      },
+      onError: (msg) => {
+        setArcadeConnecting(false);
+        setArcadeError(msg);
+      },
+      onClose: () => {
+        setArcadeConnecting(false);
+      },
+    });
+
+    realtimeSessionRef.current = handle;
+  }, [
+    cleanupArcadeRealtime,
+    arcadeStyleId,
+    stages.length,
+    arcadeSubMode,
+    arcadeTimedSec,
+    sessionGeminiKey,
+  ]);
+
+  // Unified Adopt Track handler (persists offline to IndexedDB + updates stages)
+  const handleAdoptTrack = useCallback(
+    (
+      customStage: StageConfig,
+      audioBuffer: AudioBuffer,
+      audioBytes: ArrayBuffer,
+      mimeType: string,
+      autoPlay: boolean,
+    ) => {
+      const safeBytes = audioBytes.slice(0);
+      customAudioBuffersRef.current.set(customStage.id, audioBuffer);
+      customAudioBytesRef.current.set(customStage.id, safeBytes);
+      customAudioMimeRef.current.set(customStage.id, mimeType || 'audio/mpeg');
+
+      const persistedStage: StageConfig = {
+        ...customStage,
+        stageNumber: stages.length + 1,
+        persistedOffline: true,
+      };
+
+      void savePersistedCustomTrack(persistedStage, safeBytes, mimeType);
+      setStages((prev) => [...prev, { ...persistedStage, stageNumber: prev.length + 1 }]);
+      setSelectedStageId(persistedStage.id);
+
+      if (persistedStage.source === 'lyria') {
+        grantAchievement('ai-composer');
+      }
+
+      if (autoPlay) {
+        setActiveTab('play');
+        launchStage(persistedStage, audioBuffer);
+      }
+    },
+    [grantAchievement, launchStage, stages.length],
+  );
+
+  // Save Arcade RealTime recorded WAV to local library when run ends or user clicks "结束并保存"
+  const finalizeAndSaveArcadeRecording = useCallback(() => {
+    const styleLabel = arcadeStyleLabelRef.current || '实时街机流';
+    cleanupArcadeRealtime();
+    const rec = audioPlayer.stopLiveStreamAndBuildRecording();
+    if (!rec) return null;
+
+    const analysis = analyzeAudioBuffer(rec.audioBuffer);
+    const chart = generateProportionalChart(analysis, {
+      ratioScale: 1.0,
+      seed: Math.floor(Date.now() % 100000),
+    });
+    const maxPossibleScore = Math.max(2400, chart.tiles.length * 360);
+    const title = `街机实录 · ${styleLabel.slice(0, 14)}`;
+
+    const savedStage: StageConfig = {
+      id: `arcade-${Date.now()}-${Math.floor(Math.random() * 999)}`,
+      stageNumber: stages.length + 1,
+      title,
+      subtitle: `Lyria RealTime · ${analysis.detectedBpm} BPM · ${Math.round(rec.durationSec)}s`,
+      composerTag: 'Lyria RealTime 实录',
+      source: 'arcade',
+      difficultyLabel: '街机实录 · 1.0x',
+      targetScore: Math.round(maxPossibleScore * 0.62),
+      starThresholds: [
+        Math.round(maxPossibleScore * 0.35),
+        Math.round(maxPossibleScore * 0.62),
+        Math.round(maxPossibleScore * 0.85),
+      ],
+      themeId: analysis.suggestedThemeId,
+      ratioScale: 1.0,
+      bpm: analysis.detectedBpm,
+      durationSec: rec.durationSec,
+      chart,
+      analysis,
+      persistedOffline: true,
+      category: 'electronic',
+      categoryConfidence: 0.85,
+      categoryMethod: 'acoustic-lite',
+      createdAt: Date.now(),
+    };
+
+    handleAdoptTrack(savedStage, rec.audioBuffer, rec.wavBytes, 'audio/wav', false);
+    setArcadeSavedTrackTitle(savedStage.title);
+    return savedStage;
+  }, [cleanupArcadeRealtime, stages.length, handleAdoptTrack]);
 
   // Support ?autostart=1 query param
   const autostartDoneRef = useRef(false);
@@ -449,27 +914,31 @@ export default function App() {
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.code === 'Enter' || e.code === 'Space') {
         e.preventDefault();
-        launchStage(selectedStage);
+        if (playMode === 'rogue') startRogueRun();
+        else if (playMode === 'arcade') startArcadeRealtimeRun();
+        else launchStage(selectedStage);
       }
     };
     window.addEventListener('keydown', onTitleKey);
     return () => window.removeEventListener('keydown', onTitleKey);
-  }, [phase, activeTab, historyOpen, launchStage, selectedStage]);
+  }, [
+    phase,
+    activeTab,
+    historyOpen,
+    playMode,
+    launchStage,
+    selectedStage,
+    startRogueRun,
+    startArcadeRealtimeRun,
+  ]);
 
+  // Requirement 6: Random pick from ALL tracks in the library (builtin + uploaded + AI + arcade + remix)
   const handleShuffleStages = useCallback(() => {
-    const nextSeed = lineupSeed + 7919;
-    setLineupSeed(nextSeed);
-    const nextBuiltin = pickDefaultThreeStages(nextSeed, ratioScale).map((st) =>
-      enrichBuiltinStage(st, trackMetaOverrides),
-    );
-    setStages((prev) => {
-      const customOnes = prev
-        .filter((s) => s.source !== 'builtin' || Boolean(s.remixOfId))
-        .map((s, idx) => ({ ...s, stageNumber: nextBuiltin.length + idx + 1 }));
-      return [...nextBuiltin, ...customOnes];
-    });
-    setSelectedStageId(nextBuiltin[0].id);
-  }, [lineupSeed, ratioScale, trackMetaOverrides]);
+    const picked = pickRandomStagesFromAll(stages, 1, [selectedStageId]);
+    if (picked[0]) {
+      setSelectedStageId(picked[0].id);
+    }
+  }, [stages, selectedStageId]);
 
   const handleChangeRatioScale = useCallback((nextScale: RatioScalePreset) => {
     setRatioScale(nextScale);
@@ -521,6 +990,7 @@ export default function App() {
             ...(patch.title !== undefined ? { title: patch.title } : {}),
             ...(patch.favorite !== undefined ? { favorite: patch.favorite } : {}),
             ...(patch.folderIds !== undefined ? { folderIds: patch.folderIds } : {}),
+            ...(patch.defaultSkinId !== undefined ? { defaultSkinId: patch.defaultSkinId } : {}),
             ...(patch.category !== undefined ? { category: patch.category } : {}),
             ...(patch.categoryConfidence !== undefined
               ? { categoryConfidence: patch.categoryConfidence }
@@ -567,6 +1037,16 @@ export default function App() {
       });
     },
     [persistMetaPatch],
+  );
+
+  const handleUpdateTrackDefaultSkin = useCallback(
+    (stageId: string, skinId: string | null) => {
+      persistMetaPatch(stageId, { defaultSkinId: skinId });
+      if (stageId === selectedStageId) {
+        setDisplaySkinId(skinId ?? globalSkinId);
+      }
+    },
+    [persistMetaPatch, selectedStageId, globalSkinId],
   );
 
   const handleToggleTrackFolder = useCallback(
@@ -617,7 +1097,6 @@ export default function App() {
         persistedOffline: true,
       };
 
-      // Share audio buffers/bytes for custom tracks so Remix works offline across reloads
       const srcBuf = customAudioBuffersRef.current.get(sourceStage.id);
       if (srcBuf) customAudioBuffersRef.current.set(nextRemix.id, srcBuf);
 
@@ -629,7 +1108,6 @@ export default function App() {
         customAudioMimeRef.current.set(nextRemix.id, srcMime);
         void savePersistedCustomTrack(nextRemix, cloned, srcMime);
       } else {
-        // Builtin synth remix stores metadata cleanly in IndexedDB using synthTrackId
         void savePersistedCustomTrack(nextRemix, new ArrayBuffer(0), 'audio/wav');
       }
 
@@ -643,7 +1121,6 @@ export default function App() {
     const safeFileBase =
       stage.title.replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 40) || 'rhythm-track';
 
-    // 1. Check in-memory custom audio bytes or IndexedDB
     let bytes = customAudioBytesRef.current.get(stage.id);
     let mime = customAudioMimeRef.current.get(stage.id) || 'audio/mpeg';
 
@@ -672,7 +1149,6 @@ export default function App() {
       return;
     }
 
-    // 2. Synthesize WAV export for built-in synth tracks
     if (stage.synthTrackId) {
       const blueprint = getBlueprintById(stage.synthTrackId);
       if (blueprint) {
@@ -708,45 +1184,11 @@ export default function App() {
     [selectedStageId],
   );
 
-  const handleAdoptTrack = useCallback(
-    (
-      customStage: StageConfig,
-      audioBuffer: AudioBuffer,
-      audioBytes: ArrayBuffer,
-      mimeType: string,
-      autoPlay: boolean,
-    ) => {
-      const safeBytes = audioBytes.slice(0);
-      customAudioBuffersRef.current.set(customStage.id, audioBuffer);
-      customAudioBytesRef.current.set(customStage.id, safeBytes);
-      customAudioMimeRef.current.set(customStage.id, mimeType || 'audio/mpeg');
-
-      const persistedStage: StageConfig = {
-        ...customStage,
-        stageNumber: stages.length + 1,
-        persistedOffline: true,
-      };
-
-      void savePersistedCustomTrack(persistedStage, safeBytes, mimeType);
-      setStages((prev) => [...prev, { ...persistedStage, stageNumber: prev.length + 1 }]);
-      setSelectedStageId(persistedStage.id);
-
-      if (persistedStage.source === 'lyria') {
-        grantAchievement('ai-composer');
-      }
-
-      if (autoPlay) {
-        setActiveTab('play');
-        launchStage(persistedStage, audioBuffer);
-      }
-    },
-    [grantAchievement, launchStage, stages.length],
-  );
-
-  // Skin handlers
+  // Skin handlers (updates both globalSkinId and live displaySkinId)
   const handleSelectSkin = useCallback(
     (skin: GameSkinPack) => {
-      setActiveSkinId(skin.id);
+      setGlobalSkinId(skin.id);
+      setDisplaySkinId(skin.id);
       saveActiveSkinId(skin.id);
       if (skin.author !== 'builtin') {
         grantAchievement('skin-collector');
@@ -757,7 +1199,8 @@ export default function App() {
 
   const handleResetToTheme = useCallback((themeId: ThemeId) => {
     const id = `theme-${themeId}`;
-    setActiveSkinId(id);
+    setGlobalSkinId(id);
+    setDisplaySkinId(id);
     saveActiveSkinId(id);
   }, []);
 
@@ -780,12 +1223,15 @@ export default function App() {
         saveCustomSkins(next);
         return next;
       });
-      if (activeSkinId === skinId) {
-        setActiveSkinId(null);
+      if (globalSkinId === skinId) {
+        setGlobalSkinId(null);
         saveActiveSkinId(null);
       }
+      if (displaySkinId === skinId) {
+        setDisplaySkinId(null);
+      }
     },
-    [activeSkinId],
+    [globalSkinId, displaySkinId],
   );
 
   const handleChangeAiProviderPrefs = useCallback((next: AiStyleProviderPrefs) => {
@@ -793,27 +1239,59 @@ export default function App() {
     saveAiProviderPrefs(next);
   }, []);
 
+  // Discrete HUD Sync — also handles seamless Endless Playlist audio & defaultSkinId transition!
   const handleDiscreteHudSync = useCallback(
     (snap: RunStatsSnapshot, moduleName: string) => {
       setHudSnapshot(snap);
       setActiveModuleName(moduleName);
+
+      if (snap.mode === 'endless' && snap.endlessLap > endlessSwitchedLapRef.current) {
+        const idx = endlessPendingQueueRef.current.findIndex(
+          (item) => item.lapNumber === snap.endlessLap,
+        );
+        if (idx >= 0) {
+          const [entry] = endlessPendingQueueRef.current.splice(idx, 1);
+          endlessSwitchedLapRef.current = snap.endlessLap;
+          if (entry.audioBuffer) {
+            audioPlayer.startTrack(entry.audioBuffer, 0, { loop: false });
+          }
+          setDisplaySkinId(entry.stage.defaultSkinId ?? globalSkinId);
+        }
+      }
     },
-    [],
+    [globalSkinId],
   );
 
   const handleRunEnded = useCallback(
     (finalSnap: RunStatsSnapshot) => {
       setHudSnapshot(finalSnap);
+
+      if (finalSnap.mode === 'arcade') {
+        finalizeAndSaveArcadeRecording();
+      }
+
+      if (finalSnap.mode === 'rogue' && rogueState) {
+        if (finalSnap.outcome === 'victory') {
+          const adv = advanceAfterRogueStageClear(rogueState, finalSnap);
+          setRogueState(adv.nextState);
+          setRogueBestDepth(saveRogueBestDepth(adv.nextState.bestDepth));
+        } else {
+          const over = finalizeRogueGameOver(rogueState, finalSnap);
+          setRogueState(over);
+          setRogueBestDepth(saveRogueBestDepth(over.bestDepth));
+        }
+      }
+
+      const bestMode: PlayMode = finalSnap.mode === 'endless' ? 'endless' : 'stage';
       const { map, isNewBest } = saveBestScore(
         selectedStage.id,
         finalSnap.score,
-        finalSnap.mode,
+        bestMode,
       );
-      if (finalSnap.mode === 'endless') setEndlessBestScores(map);
+      if (bestMode === 'endless') setEndlessBestScores(map);
       else setStageBestScores(map);
       setLastRunWasNewBest(isNewBest);
 
-      // Update player retention progress (streak, achievements, daily challenge)
       setPlayerProgress((prev) => {
         const evalRes = evaluateRunProgress(prev, finalSnap, {
           stageId: selectedStage.id,
@@ -855,8 +1333,208 @@ export default function App() {
       setScoreRecords(appendScoreRecord(record));
       setPhase(finalSnap.outcome === 'victory' ? 'victory' : 'gameover');
     },
-    [selectedStage, dailyChallenge],
+    [selectedStage, dailyChallenge, rogueState, finalizeAndSaveArcadeRecording],
   );
+
+  // Rogue: Continue to next local track (depths 2 or 3)
+  const handleRogueContinueLocal = useCallback(() => {
+    if (!rogueState?.currentStage) return;
+    setSelectedStageId(rogueState.currentStage.id);
+    launchStage(rogueState.currentStage, undefined, 'rogue', {
+      initialLives: rogueState.currentLives,
+      rogueDepth: rogueState.depth,
+    });
+  }, [rogueState, launchStage]);
+
+  // Rogue: Generate Branch A (continue style harder) or Branch B (new style + dynamic skin) with Lyria 3.5 (~3 min)
+  const handleRogueChooseBranch = useCallback(
+    async (choice: RogueBranchChoice) => {
+      if (!rogueState?.currentStage || rogueGeneratingBranch) return;
+      const curStage = rogueState.currentStage;
+      const nextDepth = rogueState.depth + 1;
+
+      setRogueGeneratingBranch(true);
+      setRogueBranchError(null);
+
+      try {
+        let title = `${curStage.title} · 续章`;
+        let prompt = '';
+        let bpmHint = curStage.bpm;
+        let targetRatio: RatioScalePreset = curStage.ratioScale;
+        let newStyleTag: string | undefined;
+
+        if (choice === 'continue-harder') {
+          const plan = buildContinueHarderPrompt(curStage, nextDepth);
+          title = plan.title;
+          prompt = plan.prompt;
+          bpmHint = plan.bpmHint;
+          targetRatio = plan.nextRatioScale;
+          setRogueBranchNote('正在调用 Lyria 3.5 生成延续风格高难长曲（约 3 分钟）...');
+        } else {
+          setRogueBranchNote('正在构思全新曲风...');
+          const avoid = rogueState.recentStyleTags.join(', ');
+          try {
+            const idea = await generateRogueStyleIdea({
+              avoidStyles: avoid,
+              depth: nextDepth,
+              userApiKey: sessionGeminiKey,
+            });
+            title = idea.title;
+            prompt = idea.prompt;
+            bpmHint = idea.bpmHint;
+            newStyleTag = idea.styleTag || idea.categoryLabel;
+          } catch {
+            const fallback = generateRandomAiMusicIdea(curStage.title);
+            title = fallback.title;
+            prompt = fallback.prompt;
+            bpmHint = fallback.bpmHint;
+            newStyleTag = fallback.categoryLabel;
+          }
+          targetRatio = curStage.ratioScale;
+          setRogueBranchNote(`正在调用 Lyria 3.5 创作「${title}」（约 3 分钟）...`);
+        }
+
+        const res = await requestLyriaMusic({
+          prompt,
+          model: 'lyria-3.5',
+          bpmHint,
+          durationSec: 180,
+          titleHint: title,
+          userApiKey: sessionGeminiKey,
+        });
+
+        setRogueBranchNote('正在解码音频并编排 Rogue 关卡谱面...');
+        const decoded =
+          res.kind === 'bytes'
+            ? await audioPlayer.decodeAudioBytes(res.audioBytes, res.mimeType, 180)
+            : await audioPlayer.decodeDataUrl(res.audioDataUrl, 180);
+
+        const analysis = analyzeAudioBuffer(decoded.audioBuffer);
+        const chart = generateProportionalChart(analysis, {
+          ratioScale: targetRatio,
+          seed: Math.floor(Date.now() % 100000),
+        });
+        const cat = classifyMusicLightweight({
+          title,
+          prompt,
+          bpm: analysis.detectedBpm,
+          features: analysis.features,
+        });
+
+        let assignedSkinId = curStage.defaultSkinId ?? globalSkinId;
+        if (choice === 'new-style') {
+          try {
+            setRogueBranchNote('正在分析新曲风与节奏段落，同步生成动态风格皮肤...');
+            const compact = audioPlayer.encodeAudioBufferToCompactBase64Wav(
+              decoded.audioBuffer,
+              45,
+            );
+            const totalDur = Math.max(1, analysis.durationSec);
+            const energySections = analysis.sections.slice(0, 8).map((s) => ({
+              intensity: s.intensity,
+              startRatio: Number((s.startSec / totalDur).toFixed(3)),
+              endRatio: Number((s.endSec / totalDur).toFixed(3)),
+              meanEnergy: Number(s.meanEnergy.toFixed(2)),
+            }));
+            const skinResp = await generateAiSkinPack({
+              prompt: `Dynamic skin for Rogue stage "${title}" (${MUSIC_CATEGORY_MAP[cat.category].label}, ${analysis.detectedBpm} BPM): ${prompt.slice(0, 240)}`,
+              provider: aiProviderPrefs.provider,
+              geminiModel: aiProviderPrefs.geminiModel,
+              openaiBaseUrl: aiProviderPrefs.openaiBaseUrl,
+              openaiModel: aiProviderPrefs.openaiModel,
+              geminiApiKey: sessionGeminiKey,
+              openaiApiKey: sessionOpenAiKey,
+              audioBase64: compact.base64,
+              audioMimeType: compact.mimeType,
+              musicMeta: {
+                title,
+                bpm: analysis.detectedBpm,
+                category: MUSIC_CATEGORY_MAP[cat.category].label,
+                prompt: prompt.slice(0, 240),
+              },
+              energySections,
+            });
+            handleAddCustomSkin(skinResp.skin);
+            assignedSkinId = skinResp.skin.id;
+          } catch {
+            // Keep existing skin if optional skin generation fails
+          }
+        }
+
+        const maxPossibleScore = Math.max(2400, chart.tiles.length * 360);
+        const nextStage: StageConfig = {
+          id: `rogue-${Date.now()}-${Math.floor(Math.random() * 999)}`,
+          stageNumber: stages.length + 1,
+          title,
+          subtitle: `Rogue 第 ${nextDepth} 关 · ${analysis.detectedBpm} BPM · ${Math.round(analysis.durationSec)}s`,
+          composerTag: `Rogue Lyria 3.5`,
+          source: 'lyria',
+          difficultyLabel: `Rogue #${nextDepth} · ${targetRatio}x`,
+          targetScore: Math.round(maxPossibleScore * 0.62),
+          starThresholds: [
+            Math.round(maxPossibleScore * 0.35),
+            Math.round(maxPossibleScore * 0.62),
+            Math.round(maxPossibleScore * 0.85),
+          ],
+          themeId: analysis.suggestedThemeId,
+          defaultSkinId: assignedSkinId,
+          ratioScale: targetRatio,
+          bpm: analysis.detectedBpm,
+          durationSec: analysis.durationSec,
+          lyrics: res.lyrics,
+          aiPrompt: prompt,
+          chart,
+          analysis,
+          persistedOffline: true,
+          category: cat.category,
+          categoryConfidence: cat.confidence,
+          categoryMethod: cat.method,
+          createdAt: Date.now(),
+        };
+
+        handleAdoptTrack(nextStage, decoded.audioBuffer, decoded.rawBytes, res.mimeType, false);
+        const updatedRogue = applyGeneratedRogueBranchStage(
+          rogueState,
+          nextStage,
+          newStyleTag || cat.category,
+        );
+        setRogueState(updatedRogue);
+        setRogueBestDepth(saveRogueBestDepth(updatedRogue.bestDepth));
+        setSelectedStageId(nextStage.id);
+        launchStage(nextStage, decoded.audioBuffer, 'rogue', {
+          initialLives: updatedRogue.currentLives,
+          rogueDepth: updatedRogue.depth,
+        });
+      } catch (err) {
+        setRogueBranchError(
+          err instanceof Error ? err.message : '生成 Rogue 分支音乐失败，请检查密钥与网络。',
+        );
+      } finally {
+        setRogueGeneratingBranch(false);
+        setRogueBranchNote(null);
+      }
+    },
+    [
+      rogueState,
+      rogueGeneratingBranch,
+      sessionGeminiKey,
+      sessionOpenAiKey,
+      globalSkinId,
+      aiProviderPrefs,
+      handleAddCustomSkin,
+      stages.length,
+      handleAdoptTrack,
+      launchStage,
+    ],
+  );
+
+  const handleFinishArcadeManual = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine || engine.mode !== 'arcade') return;
+    const snap = engine.getSnapshot(engine.survivalSec);
+    snap.outcome = 'victory';
+    handleRunEnded(snap);
+  }, [handleRunEnded]);
 
   const handleClearScoreRecords = useCallback(() => {
     clearScoreRecords();
@@ -868,16 +1546,24 @@ export default function App() {
   const handleTogglePause = useCallback(() => {
     setPhase((prev) => {
       if (prev === 'playing') {
+        if (engineRef.current?.mode === 'arcade') {
+          realtimeSessionRef.current?.pause();
+        }
         audioPlayer.pauseTrack();
         const engine = engineRef.current;
         if (engine) {
           const t =
-            engine.mode === 'endless' ? engine.survivalSec : audioPlayer.getCurrentTimeSec();
+            engine.mode === 'endless' || engine.mode === 'arcade'
+              ? engine.survivalSec
+              : audioPlayer.getCurrentTimeSec();
           setHudSnapshot(engine.getSnapshot(t));
         }
         return 'paused';
       }
       if (prev === 'paused') {
+        if (engineRef.current?.mode === 'arcade') {
+          realtimeSessionRef.current?.play();
+        }
         audioPlayer.resumeTrack();
         return 'playing';
       }
@@ -895,15 +1581,23 @@ export default function App() {
 
   const handleQuickRestart = useCallback(() => {
     audioPlayer.stopTrack();
-    launchStage(selectedStage);
-  }, [launchStage, selectedStage]);
+    if (playMode === 'rogue') {
+      startRogueRun();
+    } else if (playMode === 'arcade') {
+      startArcadeRealtimeRun();
+    } else {
+      launchStage(selectedStage);
+    }
+  }, [playMode, startRogueRun, startArcadeRealtimeRun, launchStage, selectedStage]);
 
   const handleReturnTitle = useCallback(() => {
     activeLaunchTokenRef.current += 1;
+    cleanupArcadeRealtime();
     audioPlayer.stopTrack();
     engineRef.current = null;
+    setArcadeLiveStage(null);
     setPhase('title');
-  }, []);
+  }, [cleanupArcadeRealtime]);
 
   const handleStartDailyChallenge = useCallback(() => {
     const target = stages.find((s) => s.id === dailyChallenge.stageId) ?? stages[0];
@@ -950,6 +1644,7 @@ export default function App() {
         runSessionId={runSessionId}
         onDiscreteHudSync={handleDiscreteHudSync}
         onRunEnded={handleRunEnded}
+        onRequestNextPlaylistTrack={handleRequestNextPlaylistTrack}
         onTogglePause={handleTogglePause}
         onToggleMute={handleToggleMute}
         onQuickRestart={handleQuickRestart}
@@ -970,11 +1665,29 @@ export default function App() {
               dailyChallenge={dailyChallenge}
               dailyCompleted={dailyCompleted}
               playerProgress={playerProgress}
+              folders={folders}
+              endlessSource={endlessSource}
+              endlessOrder={endlessOrder}
+              rogueBestDepth={rogueBestDepth}
+              arcadeSubMode={arcadeSubMode}
+              arcadeTimedSec={arcadeTimedSec}
+              arcadeStyleId={arcadeStyleId}
+              arcadeConnecting={arcadeConnecting}
+              arcadeError={arcadeError}
+              onChangeEndlessSource={setEndlessSource}
+              onChangeEndlessOrder={setEndlessOrder}
+              onChangeArcadeSubMode={setArcadeSubMode}
+              onChangeArcadeTimedSec={setArcadeTimedSec}
+              onChangeArcadeStyleId={setArcadeStyleId}
               onSelectStage={setSelectedStageId}
               onShuffleStages={handleShuffleStages}
               onChangeRatioScale={handleChangeRatioScale}
               onChangePlayMode={setPlayMode}
-              onStartGame={() => launchStage(selectedStage)}
+              onStartGame={() => {
+                if (playMode === 'rogue') startRogueRun();
+                else if (playMode === 'arcade') startArcadeRealtimeRun();
+                else launchStage(selectedStage);
+              }}
               onStartDailyChallenge={handleStartDailyChallenge}
               onOpenScoreHistory={() => setHistoryOpen(true)}
               onGoToLibrary={() => setActiveTab('music')}
@@ -990,6 +1703,7 @@ export default function App() {
               stages={stages}
               selectedStageId={selectedStage.id}
               skin={activeSkin}
+              customSkins={customSkins}
               folders={folders}
               defaultRatioScale={ratioScale}
               sessionGeminiKey={sessionGeminiKey}
@@ -1003,6 +1717,7 @@ export default function App() {
               onRenameTrack={handleRenameTrack}
               onToggleFavorite={handleToggleFavorite}
               onUpdateTrackCategory={handleUpdateTrackCategory}
+              onUpdateTrackDefaultSkin={handleUpdateTrackDefaultSkin}
               onToggleTrackFolder={handleToggleTrackFolder}
               onCreateFolder={handleCreateFolder}
               onDeleteFolder={handleDeleteFolder}
@@ -1021,6 +1736,7 @@ export default function App() {
               initialSubTab={aiSubTab}
               activeSkin={activeSkin}
               customSkins={customSkins}
+              stages={stages}
               defaultRatioScale={ratioScale}
               aiProviderPrefs={aiProviderPrefs}
               sessionGeminiKey={sessionGeminiKey}
@@ -1033,6 +1749,7 @@ export default function App() {
               onAddCustomSkin={handleAddCustomSkin}
               onDeleteCustomSkin={handleDeleteCustomSkin}
               onAdoptAiTrack={handleAdoptTrack}
+              onResolveTrackAudioBuffer={resolveStageAudioBuffer}
               onGoToSettings={() => setActiveTab('settings')}
             />
           )}
@@ -1081,6 +1798,7 @@ export default function App() {
           onPause={handleTogglePause}
           onRestart={handleQuickRestart}
           onToggleMute={handleToggleMute}
+          onFinishArcade={playMode === 'arcade' ? handleFinishArcadeManual : undefined}
         />
       )}
 
@@ -1094,6 +1812,14 @@ export default function App() {
         isNewBest={lastRunWasNewBest}
         newlyUnlockedAchievements={newlyUnlockedAchievements}
         dailyCompletedNow={dailyCompletedNow}
+        rogueState={rogueState}
+        rogueGeneratingBranch={rogueGeneratingBranch}
+        rogueBranchNote={rogueBranchNote}
+        rogueBranchError={rogueBranchError}
+        arcadeSavedTrackTitle={arcadeSavedTrackTitle}
+        onRogueChooseBranch={(ch) => void handleRogueChooseBranch(ch)}
+        onRogueContinueLocal={handleRogueContinueLocal}
+        onFinishArcade={playMode === 'arcade' ? handleFinishArcadeManual : undefined}
         onResume={handleTogglePause}
         onRestart={handleQuickRestart}
         onNextStage={handleNextStage}

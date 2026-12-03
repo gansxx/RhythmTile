@@ -3,6 +3,8 @@ import {
   Check,
   Dices,
   Download,
+  GitBranch,
+  ImagePlus,
   Loader2,
   Music2,
   Palette,
@@ -12,11 +14,14 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  Wand2,
+  X,
 } from 'lucide-react';
 import {
   AI_CATEGORY_TABS,
   AI_DURATION_OPTIONS,
   AI_PROMPT_TEMPLATES,
+  DEFAULT_AI_DURATION_SEC,
   generateRandomAiMusicIdea,
   resolveLyriaModelForDuration,
   type AiDurationSec,
@@ -31,12 +36,14 @@ import {
   drawSkinJudgmentLine,
   drawSkinParticle,
   drawSkinRhythmTile,
+  resolveDynamicSkinFrame,
 } from '../game/skinCanvasRenderer';
 import {
   PIXEL_ARCADE_SKIN,
   SAMPLE_SKIN_PACKS,
   sanitizeGameSkinPack,
   type GameSkinPack,
+  type SkinSectionIntensity,
 } from '../game/skinEngine';
 import { VISUAL_THEME_LIST } from '../game/themes';
 import type {
@@ -46,9 +53,12 @@ import type {
   ThemeId,
 } from '../game/types';
 import {
+  buildAiRemixBlueprint,
   classifyMusicWithDecisionModel,
+  enhanceMusicPrompt,
   generateAiSkinPack,
   requestLyriaMusic,
+  type LyriaImageInput,
 } from '../utils/androidBridge';
 import { audioPlayer } from '../utils/audioPlayer';
 import { triggerFileDownload } from '../utils/storage';
@@ -57,6 +67,7 @@ interface AiWorkshopViewProps {
   initialSubTab?: 'skin' | 'music';
   activeSkin: GameSkinPack;
   customSkins: GameSkinPack[];
+  stages: StageConfig[];
   defaultRatioScale: RatioScalePreset;
   aiProviderPrefs: AiStyleProviderPrefs;
   sessionGeminiKey: string;
@@ -75,34 +86,76 @@ interface AiWorkshopViewProps {
     mimeType: string,
     autoPlay: boolean,
   ) => void;
+  onResolveTrackAudioBuffer: (stage: StageConfig) => Promise<AudioBuffer | null>;
   onGoToSettings: () => void;
 }
 
 const SKIN_STYLE_PROMPTS = [
+  {
+    label: '霓虹极光动态',
+    prompt:
+      '未来霓虹极光动态风格：渐变极光背景随段落流动、轨道与方块支持呼吸透明度脉动、切角荧光方块、激光双轨判定线与菱形粒子特效。',
+  },
   {
     label: '像素街机 8-Bit',
     prompt:
       '复古 8-Bit 像素街机风格：纯直角0px边框、硬像素阴影、3D像素斜边方块、像素抖动纹理、像素虚线判定线、方块粒子、像素星空与CRT扫描线。',
   },
   {
-    label: '赛博矢量终端',
-    prompt:
-      '黑客赛博矢量终端风格：等宽字体、切角八边形方块、荧光青绿电路板纹理、激光双轨判定线、透视霓虹网格背景与菱形脉冲环。',
-  },
-  {
     label: '浮世绘版画',
     prompt:
-      '和风浮世绘宣纸版画风格：浅暖纸色界面、衬线排版、粗野派实心墨框、斜纹木刻方块纹理、朱砂红重拍提示、水波浪几何背景。',
+      '和风浮世绘宣纸版画风格：浅暖纸色界面、衬线排版、粗野派实心墨框、斜纹木刻方块纹理、朱砂红重拍提示、水波浪几何背景与段落呼吸变换。',
   },
   {
     label: '糖果波普漫画',
     prompt:
-      '明快波普艺术漫画风格：粗黑描边硬阴影、网点半调纹理胶囊方块、琴键判定线、星形彩色粒子、高饱和青黄粉撞色。',
+      '明快波普艺术漫画风格：粗黑描边硬阴影、网点半调纹理胶囊方块、琴键判定线、星形彩色粒子、高饱和青黄粉撞色与高潮色相脉冲。',
   },
 ];
 
+const REMIX_DIRECTION_PRESETS = [
+  { label: '赛博电音疾速化', dir: 'Transform into high-energy neon cyberpunk synthwave & future bass with driving four-on-the-floor kick and arpeggio drops.' },
+  { label: '国风交响融合', dir: 'Reimagine with Chinese guzheng, bamboo flute, epic taiko drums, and sweeping orchestral strings.' },
+  { label: '复古 8-Bit 街机', dir: 'Arrange as a fast-paced retro 8-bit chiptune arcade boss remix with crisp square-wave leads.' },
+  { label: '爵士钢琴摇摆', dir: 'Rearrange into an upbeat Tokyo fusion jazz piano trio with walking bass and intricate swing percussion.' },
+];
+
+async function compressImageFileToJpeg(file: File): Promise<LyriaImageInput> {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('读取图片失败'));
+    reader.readAsDataURL(file);
+  });
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('解析图片失败'));
+    el.src = dataUrl;
+  });
+
+  const maxDim = 1024;
+  const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+  const w = Math.max(1, Math.round(img.width * scale));
+  const h = Math.max(1, Math.round(img.height * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas 不可用');
+  ctx.drawImage(img, 0, 0, w, h);
+  const compressedUrl = canvas.toDataURL('image/jpeg', 0.84);
+  const commaIdx = compressedUrl.indexOf(',');
+  return {
+    mimeType: 'image/jpeg',
+    dataBase64: commaIdx >= 0 ? compressedUrl.slice(commaIdx + 1) : compressedUrl,
+  };
+}
+
 function SkinLivePreviewCanvas({ skin }: { skin: GameSkinPack }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [previewPhaseLabel, setPreviewPhaseLabel] = useState('GROOVE');
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -112,6 +165,8 @@ function SkinLivePreviewCanvas({ skin }: { skin: GameSkinPack }) {
 
     let raf = 0;
     const startMs = performance.now();
+    const intensities: SkinSectionIntensity[] = ['calm', 'groove', 'chorus', 'drop'];
+    let lastLabelIdx = -1;
 
     const draw = (nowMs: number) => {
       const t = (nowMs - startMs) / 1000;
@@ -125,11 +180,25 @@ function SkinLivePreviewCanvas({ skin }: { skin: GameSkinPack }) {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.imageSmoothingEnabled = !skin.canvas.pixelateCanvas;
 
+      const phaseIdx = Math.floor(t / 3) % 4;
+      if (phaseIdx !== lastLabelIdx) {
+        lastLabelIdx = phaseIdx;
+        setPreviewPhaseLabel(intensities[phaseIdx].toUpperCase());
+      }
+
       const beatPulse = Math.pow(Math.max(0, 1 - ((t * 2) % 1) * 2.4), 2);
+      const dynFrame = resolveDynamicSkinFrame(
+        skin,
+        t,
+        12,
+        intensities[phaseIdx],
+        beatPulse,
+      );
+
       ctx.clearRect(0, 0, w, h);
 
-      if (skin.ui.backdropMode !== 'image') {
-        drawProceduralBackdrop(ctx, w, h, skin, t, beatPulse);
+      if (skin.ui.backdropMode !== 'image' || dynFrame.enabled) {
+        drawProceduralBackdrop(ctx, w, h, skin, t, beatPulse, dynFrame);
       } else {
         ctx.fillStyle = skin.ui.canvasBaseColor;
         ctx.fillRect(0, 0, w, h);
@@ -140,6 +209,9 @@ function SkinLivePreviewCanvas({ skin }: { skin: GameSkinPack }) {
       const judgeY = Math.round(h * 0.78);
       const laneW = trackW / 4;
       const tr = { x: trackX, y: 0, w: trackW, h, judgeY };
+
+      ctx.save();
+      ctx.globalAlpha = dynFrame.enabled ? dynFrame.trackOpacity : 1;
 
       for (let i = 0; i < 4; i++) {
         ctx.fillStyle = i % 2 === 0 ? skin.canvas.trackBg : skin.canvas.trackLaneAltBg;
@@ -162,18 +234,19 @@ function SkinLivePreviewCanvas({ skin }: { skin: GameSkinPack }) {
 
       drawSkinJudgmentLine(ctx, tr, skin, beatPulse, beatPulse * 0.6, false);
 
-      // Animate 4 sample notes (tap, hold, chord pair)
       const cycle = (t * 0.55) % 1;
       const y1 = ((cycle * (judgeY + 80)) % (judgeY + 80)) - 60;
       const y2 = (((cycle + 0.35) * (judgeY + 80)) % (judgeY + 80)) - 90;
       const y3 = (((cycle + 0.68) * (judgeY + 80)) % (judgeY + 80)) - 60;
 
+      ctx.globalAlpha = dynFrame.enabled ? dynFrame.tileOpacity : 1;
       drawSkinRhythmTile(ctx, trackX + 4, y1, laneW - 8, 56, 'tap', '1/2', false, 0, false, skin);
       drawSkinRhythmTile(ctx, trackX + laneW + 4, y2, laneW - 8, 92, 'hold', '2', true, 0.55, false, skin);
       drawSkinRhythmTile(ctx, trackX + laneW * 2 + 4, y3, laneW - 8, 56, 'chord', '1', false, 0, false, skin);
       drawSkinRhythmTile(ctx, trackX + laneW * 3 + 4, y3, laneW - 8, 56, 'chord', '1', false, 0, false, skin);
 
-      // Animated sample hit ring & particles
+      ctx.restore();
+
       const ringProgress = (t * 1.4) % 1;
       const ringX = trackX + laneW * 0.5;
       drawSkinHitRing(
@@ -240,7 +313,8 @@ function SkinLivePreviewCanvas({ skin }: { skin: GameSkinPack }) {
           borderRadius: `${Math.min(6, skin.ui.borderRadiusPx)}px`,
         }}
       >
-        方块: {skin.canvas.tileShape} · 纹理: {skin.canvas.tileTexture} · 粒子: {skin.canvas.particleShape}
+        方块: {skin.canvas.tileShape} · 纹理: {skin.canvas.tileTexture}
+        {skin.dynamicEffects?.enabled ? ` · 动态段落: ${previewPhaseLabel}` : ''}
       </div>
     </div>
   );
@@ -250,6 +324,7 @@ export function AiWorkshopView({
   initialSubTab = 'skin',
   activeSkin,
   customSkins,
+  stages,
   defaultRatioScale,
   aiProviderPrefs,
   sessionGeminiKey,
@@ -262,6 +337,7 @@ export function AiWorkshopView({
   onAddCustomSkin,
   onDeleteCustomSkin,
   onAdoptAiTrack,
+  onResolveTrackAudioBuffer,
   onGoToSettings,
 }: AiWorkshopViewProps) {
   const [subTab, setSubTab] = useState<'skin' | 'music'>(initialSubTab);
@@ -274,18 +350,38 @@ export function AiWorkshopView({
   const skinImportRef = useRef<HTMLInputElement | null>(null);
 
   // AI Music Generator state
+  const [musicComposeMode, setMusicComposeMode] = useState<'text' | 'remix' | 'image'>('text');
   const [templateCat, setTemplateCat] = useState<AiPromptCategory>('all');
   const [musicTitle, setMusicTitle] = useState(AI_PROMPT_TEMPLATES[0].title);
   const [musicPrompt, setMusicPrompt] = useState(AI_PROMPT_TEMPLATES[0].prompt);
   const [musicBpmHint, setMusicBpmHint] = useState<number>(AI_PROMPT_TEMPLATES[0].bpmHint);
-  const [musicDuration, setMusicDuration] = useState<AiDurationSec>(30);
+  const [musicDuration, setMusicDuration] = useState<AiDurationSec>(DEFAULT_AI_DURATION_SEC);
+  const [autoGenerateSkin, setAutoGenerateSkin] = useState<boolean>(true);
+  const [enhanceWithLyrics, setEnhanceWithLyrics] = useState<boolean>(false);
+  const [enhancingPrompt, setEnhancingPrompt] = useState<boolean>(false);
   const [generatingMusic, setGeneratingMusic] = useState(false);
   const [musicStageNote, setMusicStageNote] = useState<string | null>(null);
   const [musicError, setMusicError] = useState<string | null>(null);
 
+  // Image-to-Music state (up to 4 images)
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const [uploadedImages, setUploadedImages] = useState<
+    Array<LyriaImageInput & { previewUrl: string; name: string }>
+  >([]);
+
+  // AI Audio Remix state
+  const [remixSourceId, setRemixSourceId] = useState<string>(() => stages[0]?.id ?? '');
+  const [remixDirection, setRemixDirection] = useState<string>(REMIX_DIRECTION_PRESETS[0].dir);
+
   useEffect(() => {
     setSubTab(initialSubTab);
   }, [initialSubTab]);
+
+  useEffect(() => {
+    if (!remixSourceId && stages[0]?.id) {
+      setRemixSourceId(stages[0].id);
+    }
+  }, [remixSourceId, stages]);
 
   const activeProviderReady =
     aiProviderPrefs.provider === 'openai'
@@ -312,7 +408,7 @@ export function AiWorkshopView({
       onAddCustomSkin(resp.skin);
       onSelectSkin(resp.skin);
       setSkinFeedback(
-        `已通过 ${resp.provider === 'openai' ? 'OpenAI 兼容 API' : 'Gemini'} (${resp.model}) 生成并应用「${resp.skin.name}」结构皮肤！`,
+        `已通过 ${resp.provider === 'openai' ? 'OpenAI 兼容 API' : 'Gemini'} (${resp.model}) 生成并应用「${resp.skin.name}」分段动态皮肤！`,
       );
     } catch (err) {
       setSkinError(err instanceof Error ? err.message : 'AI 动态风格生成失败。');
@@ -338,25 +434,78 @@ export function AiWorkshopView({
     }
   };
 
+  const handleEnhancePrompt = async () => {
+    if (!musicPrompt.trim()) return;
+    setEnhancingPrompt(true);
+    setMusicError(null);
+    setMusicStageNote('正在使用最低功耗 Gemini (3.1 Flash-Lite) 优化增强提示词...');
+    try {
+      const res = await enhanceMusicPrompt({
+        prompt: musicPrompt.trim(),
+        durationSec: musicDuration,
+        bpmHint: musicBpmHint,
+        withLyrics: enhanceWithLyrics,
+        userApiKey: sessionGeminiKey,
+      });
+      setMusicPrompt(res.enhancedPrompt);
+      if (res.suggestedTitle) setMusicTitle(res.suggestedTitle);
+      if (res.suggestedBpm) setMusicBpmHint(res.suggestedBpm);
+      setMusicStageNote(`提示词已由 ${res.model} 优化增强！`);
+    } catch (err) {
+      setMusicError(err instanceof Error ? err.message : '提示词增强失败。');
+    } finally {
+      setEnhancingPrompt(false);
+    }
+  };
+
+  const handleSelectImages = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []).slice(0, 4 - uploadedImages.length);
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    try {
+      const compressed = await Promise.all(
+        files.map(async (f) => {
+          const item = await compressImageFileToJpeg(f);
+          return {
+            ...item,
+            previewUrl: `data:${item.mimeType};base64,${item.dataBase64}`,
+            name: f.name,
+          };
+        }),
+      );
+      setUploadedImages((prev) => [...prev, ...compressed].slice(0, 4));
+      setMusicError(null);
+    } catch {
+      setMusicError('图片读取或压缩失败，请尝试 JPG / PNG / WebP 图片。');
+    }
+  };
+
   const runLyriaGeneration = async (
     promptText: string,
     titleHint: string,
     bpmHint: number,
     durationSec: AiDurationSec,
     autoPlay: boolean,
+    options?: {
+      images?: LyriaImageInput[];
+      remixOfId?: string;
+    },
   ) => {
     setGeneratingMusic(true);
     setMusicError(null);
-    setMusicStageNote(`正在调用 Google Lyria 生成约 ${durationSec} 秒音乐...`);
+    const hasImages = Boolean(options?.images && options.images.length > 0);
+    const model = resolveLyriaModelForDuration(durationSec, hasImages);
+    setMusicStageNote(`正在调用 ${model} 创作约 ${durationSec} 秒音乐...`);
 
     try {
-      const model = resolveLyriaModelForDuration(durationSec);
       const res = await requestLyriaMusic({
         prompt: promptText,
         model,
         bpmHint,
         durationSec,
         titleHint,
+        images: options?.images,
         userApiKey: sessionGeminiKey,
       });
 
@@ -383,7 +532,6 @@ export function AiWorkshopView({
         seed: Math.floor(Date.now() % 100000),
       });
 
-      // Attempt Google Decision Model classification cleanly; fallback explicitly to acoustic-lite
       let categoryRes = classifyMusicLightweight({
         title: titleHint,
         prompt: promptText,
@@ -411,7 +559,47 @@ export function AiWorkshopView({
         };
         finalMethod = 'gemini-decision-1';
       } catch {
-        // Decision Model optional here; keep explicit acoustic-lite label
+        // Decision Model optional
+      }
+
+      // Synchronous hybrid dynamic skin generation if toggled on
+      let matchedSkinId: string | undefined;
+      if (autoGenerateSkin) {
+        try {
+          setMusicStageNote('正在由 AI 分析音乐节奏与分段氛围，同步生成动态风格模板...');
+          const compactAudio = audioPlayer.encodeAudioBufferToCompactBase64Wav(audioBuffer, 45);
+          const totalDur = Math.max(1, analysis.durationSec);
+          const energySections = analysis.sections.slice(0, 8).map((s) => ({
+            intensity: s.intensity,
+            startRatio: Number((s.startSec / totalDur).toFixed(3)),
+            endRatio: Number((s.endSec / totalDur).toFixed(3)),
+            meanEnergy: Number(s.meanEnergy.toFixed(2)),
+          }));
+          const skinResp = await generateAiSkinPack({
+            prompt: `Matching visual skin for song "${titleHint}" (${MUSIC_CATEGORY_MAP[categoryRes.category].label}, ${analysis.detectedBpm} BPM): ${promptText.slice(0, 260)}`,
+            provider: aiProviderPrefs.provider,
+            geminiModel: aiProviderPrefs.geminiModel,
+            openaiBaseUrl: aiProviderPrefs.openaiBaseUrl,
+            openaiModel: aiProviderPrefs.openaiModel,
+            geminiApiKey: sessionGeminiKey,
+            openaiApiKey: sessionOpenAiKey,
+            audioBase64: compactAudio.base64,
+            audioMimeType: compactAudio.mimeType,
+            musicMeta: {
+              title: titleHint,
+              bpm: analysis.detectedBpm,
+              category: MUSIC_CATEGORY_MAP[categoryRes.category].label,
+              prompt: promptText.slice(0, 280),
+              lyrics: res.lyrics?.slice(0, 180),
+            },
+            energySections,
+          });
+          onAddCustomSkin(skinResp.skin);
+          onSelectSkin(skinResp.skin);
+          matchedSkinId = skinResp.skin.id;
+        } catch {
+          // Graceful fallback: music creation still succeeds if skin call fails
+        }
       }
 
       const maxPossibleScore = Math.max(2400, chart.tiles.length * 360);
@@ -422,7 +610,9 @@ export function AiWorkshopView({
         subtitle: `AI 作曲 · ${analysis.detectedBpm} BPM · ${Math.round(analysis.durationSec)}s`,
         composerTag: `Lyria (${res.model})`,
         source: 'lyria',
-        difficultyLabel: `AI 原创 · ${defaultRatioScale}x`,
+        difficultyLabel: options?.remixOfId
+          ? `AI Remix · ${defaultRatioScale}x`
+          : `AI 原创 · ${defaultRatioScale}x`,
         targetScore: Math.round(maxPossibleScore * 0.62),
         starThresholds: [
           Math.round(maxPossibleScore * 0.35),
@@ -430,11 +620,13 @@ export function AiWorkshopView({
           Math.round(maxPossibleScore * 0.85),
         ],
         themeId: analysis.suggestedThemeId,
+        defaultSkinId: matchedSkinId,
         ratioScale: defaultRatioScale,
         bpm: analysis.detectedBpm,
         durationSec: analysis.durationSec,
         lyrics: res.lyrics,
         aiPrompt: promptText,
+        remixOfId: options?.remixOfId,
         chart,
         analysis,
         persistedOffline: true,
@@ -446,7 +638,9 @@ export function AiWorkshopView({
 
       onAdoptAiTrack(newStage, audioBuffer, rawBytes, res.mimeType, autoPlay);
       setMusicStageNote(
-        `已完成「${newStage.title}」并保存至本地曲库（分类：${MUSIC_CATEGORY_MAP[categoryRes.category].label} · ${finalMethod}）。`,
+        `已完成「${newStage.title}」并保存至本地曲库（${MUSIC_CATEGORY_MAP[categoryRes.category].label}${
+          matchedSkinId ? ' · 已同步绑定专属动态风格' : ''
+        }）。`,
       );
     } catch (err) {
       setMusicError(err instanceof Error ? err.message : 'AI 音乐生成失败。');
@@ -455,10 +649,55 @@ export function AiWorkshopView({
     }
   };
 
+  const handleRunAiAudioRemix = async (autoPlay: boolean) => {
+    const srcStage = stages.find((s) => s.id === remixSourceId) ?? stages[0];
+    if (!srcStage) {
+      setMusicError('曲库中暂无可用于 Remix 的曲目。');
+      return;
+    }
+
+    setGeneratingMusic(true);
+    setMusicError(null);
+    setMusicStageNote(`正在解析「${srcStage.title}」的音频与旋律结构...`);
+
+    try {
+      const buf = await onResolveTrackAudioBuffer(srcStage);
+      const compact = buf ? audioPlayer.encodeAudioBufferToCompactBase64Wav(buf, 40) : null;
+
+      const blueprint = await buildAiRemixBlueprint({
+        sourceTitle: srcStage.title,
+        sourceBpm: srcStage.bpm,
+        sourcePrompt: srcStage.aiPrompt,
+        sourceLyrics: srcStage.lyrics,
+        remixDirection: remixDirection.trim() || REMIX_DIRECTION_PRESETS[0].dir,
+        targetDurationSec: musicDuration,
+        audioBase64: compact?.base64,
+        audioMimeType: compact?.mimeType,
+        userApiKey: sessionGeminiKey,
+      });
+
+      setMusicStageNote(`已生成听音重编蓝图（${blueprint.styleSummary}），正在由 Lyria 3.5 再创作...`);
+      await runLyriaGeneration(
+        blueprint.remixPrompt,
+        blueprint.suggestedTitle || `${srcStage.title} · Remix`,
+        blueprint.suggestedBpm || srcStage.bpm,
+        musicDuration,
+        autoPlay,
+        { remixOfId: srcStage.id },
+      );
+    } catch (err) {
+      setMusicError(err instanceof Error ? err.message : 'AI Remix 失败。');
+      setGeneratingMusic(false);
+    }
+  };
+
   const filteredTemplates =
     templateCat === 'all'
       ? AI_PROMPT_TEMPLATES
       : AI_PROMPT_TEMPLATES.filter((t) => t.category === templateCat);
+
+  const selectedDurationOpt =
+    AI_DURATION_OPTIONS.find((o) => o.seconds === musicDuration) ?? AI_DURATION_OPTIONS[2];
 
   return (
     <div
@@ -477,7 +716,7 @@ export function AiWorkshopView({
                 AI 创作工坊
               </h1>
               <p className="text-xs mt-0.5" style={{ color: activeSkin.ui.textMuted }}>
-                动态生成全新游戏界面与方块结构风格 · Lyria AI 原创作曲
+                动态特效皮肤模板 · Lyria 3.5 长曲 / 图片作曲 / 听音 Remix
               </p>
             </div>
             <button
@@ -516,7 +755,7 @@ export function AiWorkshopView({
               }}
             >
               <Palette className="w-4 h-4" />
-              <span>AI 界面与方块风格</span>
+              <span>AI 界面与动态风格</span>
             </button>
             <button
               type="button"
@@ -530,7 +769,7 @@ export function AiWorkshopView({
               }}
             >
               <Music2 className="w-4 h-4" />
-              <span>AI 音乐作曲 (Lyria)</span>
+              <span>AI 音乐作曲 (Lyria 3.5)</span>
             </button>
           </div>
         </header>
@@ -538,12 +777,12 @@ export function AiWorkshopView({
         {/* SUBTAB 1: DYNAMIC AI SKIN STUDIO */}
         {subTab === 'skin' && (
           <div className="space-y-4">
-            {/* Live Canvas Preview of Active Skin */}
             <section className="skin-panel p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <div className="text-xs font-bold" style={{ color: activeSkin.ui.accentHex }}>
                     当前生效风格 · {activeSkin.styleTag}
+                    {activeSkin.dynamicEffects?.enabled ? ' · ✨ 动态特效' : ''}
                   </div>
                   <h2
                     className="font-display text-base sm:text-lg font-extrabold"
@@ -594,14 +833,14 @@ export function AiWorkshopView({
               </p>
             </section>
 
-            {/* Built-in Structural Sample Showcase (Pixel Arcade 8-Bit Featured!) */}
+            {/* Built-in Dynamic + Structural Sample Skins */}
             <section className="skin-panel p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <h2
                   className="font-display text-sm sm:text-base font-extrabold"
                   style={{ color: activeSkin.ui.textPrimary }}
                 >
-                  结构变形皮肤样例（非单纯换色）
+                  预设动态效果 & 结构变形皮肤
                 </h2>
                 <button
                   type="button"
@@ -614,9 +853,10 @@ export function AiWorkshopView({
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                 {SAMPLE_SKIN_PACKS.map((sample) => {
                   const selected = activeSkin.id === sample.id;
+                  const isDynamic = Boolean(sample.dynamicEffects?.enabled);
                   return (
                     <button
                       key={sample.id}
@@ -643,7 +883,7 @@ export function AiWorkshopView({
                       <p className="text-[11px] line-clamp-2" style={{ color: sample.ui.textMuted }}>
                         {sample.description}
                       </p>
-                      <div className="flex items-center gap-1.5 pt-1">
+                      <div className="flex items-center gap-1.5 pt-1 flex-wrap">
                         <span
                           className="w-4 h-4 inline-block border"
                           style={{
@@ -662,13 +902,24 @@ export function AiWorkshopView({
                         <span className="text-[10px] font-mono-num" style={{ color: sample.ui.accentHex }}>
                           {sample.canvas.tileShape}
                         </span>
+                        {isDynamic && (
+                          <span
+                            className="text-[9px] font-bold px-1.5 py-0.5 ml-auto"
+                            style={{
+                              backgroundColor: sample.ui.accentHex,
+                              color: sample.ui.accentTextHex,
+                              borderRadius: '4px',
+                            }}
+                          >
+                            动态特效
+                          </span>
+                        )}
                       </div>
                     </button>
                   );
                 })}
               </div>
 
-              {/* Classic Illustrated Themes Row */}
               <div className="pt-2 border-t border-solid space-y-2" style={{ borderColor: activeSkin.ui.borderColor }}>
                 <div className="text-xs font-semibold" style={{ color: activeSkin.ui.textMuted }}>
                   经典插画背景主题：
@@ -704,7 +955,7 @@ export function AiWorkshopView({
               </div>
             </section>
 
-            {/* AI Dynamic Skin Prompt Generator (Gemini OR OpenAI-Compatible API) */}
+            {/* AI Dynamic Skin Prompt Generator */}
             <section className="skin-panel p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -712,7 +963,7 @@ export function AiWorkshopView({
                     className="font-display text-sm sm:text-base font-extrabold"
                     style={{ color: activeSkin.ui.textPrimary }}
                   >
-                    AI 生成全新动态前端样式
+                    AI 生成全新分段动态风格
                   </h2>
                   <p className="text-[11px]" style={{ color: activeSkin.ui.textMuted }}>
                     当前引擎：
@@ -772,7 +1023,7 @@ export function AiWorkshopView({
                 data-testid="skin-prompt-input"
                 value={skinPrompt}
                 onChange={(e) => setSkinPrompt(e.target.value)}
-                placeholder="描述你想要的整体前端美学、方块几何形状、纹理、判定线与粒子效果..."
+                placeholder="描述你想要的整体美学、方块几何形状、分段动态背景变换与透明度呼吸效果..."
                 className="skin-btn w-full p-3 text-xs sm:text-sm outline-none resize-none"
                 style={{
                   backgroundColor: activeSkin.ui.surfaceAltBg,
@@ -793,7 +1044,7 @@ export function AiWorkshopView({
                 ) : (
                   <Sparkles className="w-4 h-4" />
                 )}
-                <span>{generatingSkin ? 'AI 正在设计结构样式与方块...' : 'AI 生成并立即应用新风格'}</span>
+                <span>{generatingSkin ? 'AI 正在设计分段动态样式与方块...' : 'AI 生成并立即应用动态风格'}</span>
               </button>
 
               {skinFeedback && (
@@ -836,6 +1087,7 @@ export function AiWorkshopView({
                         >
                           <div className="text-xs font-bold truncate" style={{ color: activeSkin.ui.textPrimary }}>
                             {cs.name}
+                            {cs.dynamicEffects?.enabled ? ' ✨' : ''}
                           </div>
                           <div className="text-[11px] truncate" style={{ color: activeSkin.ui.textMuted }}>
                             {cs.canvas.tileShape} · {cs.canvas.tileTexture} · {cs.author}
@@ -859,7 +1111,7 @@ export function AiWorkshopView({
           </div>
         )}
 
-        {/* SUBTAB 2: AI LYRIA MUSIC COMPOSER */}
+        {/* SUBTAB 2: AI LYRIA 3.5 MUSIC COMPOSER */}
         {subTab === 'music' && (
           <div className="space-y-4">
             <section className="skin-panel p-4 space-y-3.5">
@@ -869,10 +1121,10 @@ export function AiWorkshopView({
                     className="font-display text-base font-extrabold"
                     style={{ color: activeSkin.ui.textPrimary }}
                   >
-                    Google Lyria AI 作曲
+                    Google Lyria 3.5 AI 作曲
                   </h2>
                   <p className="text-xs" style={{ color: activeSkin.ui.textMuted }}>
-                    生成完成后自动编谱、自动归类并永久保存至本地曲库
+                    默认 1 分半（最长支持 4 分钟）· 支持文字、听音 Remix 与多图创作
                   </p>
                 </div>
 
@@ -881,6 +1133,7 @@ export function AiWorkshopView({
                   disabled={generatingMusic}
                   onClick={() => {
                     const idea = generateRandomAiMusicIdea(musicTitle);
+                    setMusicComposeMode('text');
                     setMusicTitle(idea.title);
                     setMusicPrompt(idea.prompt);
                     setMusicBpmHint(idea.bpmHint);
@@ -893,139 +1146,483 @@ export function AiWorkshopView({
                 </button>
               </div>
 
-              {/* Template Category Filter */}
-              <div className="flex flex-wrap gap-1.5">
-                {AI_CATEGORY_TABS.map((cat) => {
-                  const active = templateCat === cat.id;
+              {/* 3 Creation Modes: Text / AI Audio Remix / Image-to-Music */}
+              <div
+                className="grid grid-cols-3 p-1 border-solid"
+                style={{
+                  backgroundColor: activeSkin.ui.surfaceAltBg,
+                  borderColor: activeSkin.ui.borderColor,
+                  borderWidth: `${activeSkin.ui.borderWidthPx}px`,
+                  borderRadius: `${Math.min(10, activeSkin.ui.borderRadiusPx)}px`,
+                }}
+              >
+                {(
+                  [
+                    { id: 'text', label: '文字 / 模板作曲', icon: Sparkles },
+                    { id: 'remix', label: 'AI 听音 Remix', icon: GitBranch },
+                    { id: 'image', label: '图片灵感作曲', icon: ImagePlus },
+                  ] as const
+                ).map((mode) => {
+                  const Icon = mode.icon;
+                  const active = musicComposeMode === mode.id;
                   return (
                     <button
-                      key={cat.id}
+                      key={mode.id}
                       type="button"
-                      onClick={() => setTemplateCat(cat.id)}
-                      className="skin-btn h-8 px-2.5 text-xs font-semibold cursor-pointer"
+                      data-testid={`compose-mode-${mode.id}`}
+                      onClick={() => setMusicComposeMode(mode.id)}
+                      className="h-9 text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
                       style={{
-                        backgroundColor: active ? activeSkin.ui.accentHex : activeSkin.ui.surfaceAltBg,
-                        borderColor: active ? activeSkin.ui.accentHex : activeSkin.ui.borderColor,
-                        color: active ? activeSkin.ui.accentTextHex : activeSkin.ui.textPrimary,
+                        borderRadius: `${Math.max(0, Math.min(8, activeSkin.ui.borderRadiusPx - 2))}px`,
+                        backgroundColor: active ? activeSkin.ui.accentHex : 'transparent',
+                        color: active ? activeSkin.ui.accentTextHex : activeSkin.ui.textMuted,
                       }}
                     >
-                      {cat.label}
+                      <Icon className="w-3.5 h-3.5" />
+                      <span>{mode.label}</span>
                     </button>
                   );
                 })}
               </div>
 
-              {/* Prompt Templates Grid */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                {filteredTemplates.slice(0, 6).map((tpl) => {
-                  const selected = musicPrompt === tpl.prompt;
-                  return (
-                    <button
-                      key={tpl.id}
-                      type="button"
-                      onClick={() => {
-                        setMusicTitle(tpl.title);
-                        setMusicPrompt(tpl.prompt);
-                        setMusicBpmHint(tpl.bpmHint);
-                        setMusicDuration(tpl.defaultDurationSec);
-                      }}
-                      className="skin-card p-2.5 text-left cursor-pointer"
-                      style={{
-                        backgroundColor: activeSkin.ui.surfaceAltBg,
-                        borderColor: selected ? activeSkin.ui.accentHex : activeSkin.ui.borderColor,
-                      }}
-                    >
-                      <div className="text-xs font-bold truncate" style={{ color: activeSkin.ui.textPrimary }}>
-                        {tpl.title}
-                      </div>
-                      <div className="text-[10px] font-mono-num mt-0.5" style={{ color: activeSkin.ui.textMuted }}>
-                        {tpl.categoryLabel} · {tpl.bpmHint} BPM
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
+              {/* Track Name + Extended Duration Selector (30s..240s, default 90s) */}
+              <div className="space-y-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={musicTitle}
+                    onChange={(e) => setMusicTitle(e.target.value)}
+                    placeholder="为生成的 AI 曲目命名"
+                    maxLength={32}
+                    className="skin-btn h-10 px-3 text-xs sm:text-sm outline-none"
+                    style={{
+                      backgroundColor: activeSkin.ui.surfaceAltBg,
+                      borderColor: activeSkin.ui.borderColor,
+                      color: activeSkin.ui.textPrimary,
+                    }}
+                  />
+                  <div className="flex items-center justify-between px-3 h-10 skin-btn text-xs" style={{ backgroundColor: activeSkin.ui.surfaceAltBg, borderColor: activeSkin.ui.borderColor, color: activeSkin.ui.textMuted }}>
+                    <span>目标时长：{selectedDurationOpt.label}</span>
+                    <span className="font-mono-num" style={{ color: activeSkin.ui.accentHex }}>
+                      {selectedDurationOpt.recommendedModel}
+                    </span>
+                  </div>
+                </div>
 
-              {/* Track Name + Duration Control */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <input
-                  type="text"
-                  value={musicTitle}
-                  onChange={(e) => setMusicTitle(e.target.value)}
-                  placeholder="为生成的 AI 曲目命名"
-                  maxLength={32}
-                  className="skin-btn h-10 px-3 text-xs sm:text-sm outline-none"
-                  style={{
-                    backgroundColor: activeSkin.ui.surfaceAltBg,
-                    borderColor: activeSkin.ui.borderColor,
-                    color: activeSkin.ui.textPrimary,
-                  }}
-                />
-                <div className="grid grid-cols-5 gap-1">
+                <div className="grid grid-cols-4 sm:grid-cols-7 gap-1">
                   {AI_DURATION_OPTIONS.map((opt) => {
                     const active = musicDuration === opt.seconds;
                     return (
                       <button
                         key={opt.seconds}
                         type="button"
+                        data-testid={`duration-opt-${opt.seconds}`}
                         onClick={() => setMusicDuration(opt.seconds)}
-                        className="skin-btn h-10 text-[11px] font-mono-num font-bold cursor-pointer"
+                        className="skin-btn py-1.5 px-1 text-center cursor-pointer"
                         style={{
                           backgroundColor: active ? activeSkin.ui.accentHex : activeSkin.ui.surfaceAltBg,
                           borderColor: active ? activeSkin.ui.accentHex : activeSkin.ui.borderColor,
                           color: active ? activeSkin.ui.accentTextHex : activeSkin.ui.textPrimary,
                         }}
                       >
-                        {opt.seconds}s
+                        <div className="text-[11px] font-mono-num font-bold">{opt.label}</div>
+                        <div className="text-[9px] opacity-80">{opt.sublabel}</div>
                       </button>
                     );
                   })}
                 </div>
               </div>
 
-              <textarea
-                rows={3}
-                value={musicPrompt}
-                onChange={(e) => setMusicPrompt(e.target.value)}
-                placeholder="输入乐器、风格、情绪与节奏提示词..."
-                className="skin-btn w-full p-3 text-xs sm:text-sm outline-none resize-none"
-                style={{
-                  backgroundColor: activeSkin.ui.surfaceAltBg,
-                  borderColor: activeSkin.ui.borderColor,
-                  color: activeSkin.ui.textPrimary,
-                }}
-              />
+              {/* Synchronous Dynamic Skin Toggle */}
+              <label
+                className="skin-card p-2.5 flex items-center justify-between gap-2 cursor-pointer"
+                style={{ backgroundColor: activeSkin.ui.surfaceAltBg }}
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-bold" style={{ color: activeSkin.ui.textPrimary }}>
+                    同步分析音乐并生成专属分段动态风格
+                  </div>
+                  <div className="text-[10.5px]" style={{ color: activeSkin.ui.textMuted }}>
+                    生成音频后自动解析节奏段落与氛围，定制透明脉动与动态背景皮肤并绑定至该曲
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  data-testid="auto-generate-skin-checkbox"
+                  checked={autoGenerateSkin}
+                  onChange={(e) => setAutoGenerateSkin(e.target.checked)}
+                  className="w-4 h-4 accent-current shrink-0"
+                  style={{ color: activeSkin.ui.accentHex }}
+                />
+              </label>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  disabled={generatingMusic || !musicPrompt.trim()}
-                  onClick={() =>
-                    void runLyriaGeneration(musicPrompt, musicTitle, musicBpmHint, musicDuration, false)
-                  }
-                  className="skin-btn min-h-[46px] text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-                  style={{
-                    backgroundColor: activeSkin.ui.surfaceAltBg,
-                    borderColor: activeSkin.ui.accentHex,
-                    color: activeSkin.ui.accentHex,
-                  }}
-                >
-                  {generatingMusic ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-                  <span>生成并保存到曲库</span>
-                </button>
+              {/* MODE A: TEXT & PRESET TEMPLATES (INCLUDING LYRICS TEMPLATES) */}
+              {musicComposeMode === 'text' && (
+                <>
+                  <div className="flex flex-wrap gap-1.5">
+                    {AI_CATEGORY_TABS.map((cat) => {
+                      const active = templateCat === cat.id;
+                      return (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          onClick={() => setTemplateCat(cat.id)}
+                          className="skin-btn h-8 px-2.5 text-xs font-semibold cursor-pointer"
+                          style={{
+                            backgroundColor: active ? activeSkin.ui.accentHex : activeSkin.ui.surfaceAltBg,
+                            borderColor: active ? activeSkin.ui.accentHex : activeSkin.ui.borderColor,
+                            color: active ? activeSkin.ui.accentTextHex : activeSkin.ui.textPrimary,
+                          }}
+                        >
+                          {cat.label}
+                        </button>
+                      );
+                    })}
+                  </div>
 
-                <button
-                  type="button"
-                  disabled={generatingMusic || !musicPrompt.trim()}
-                  onClick={() =>
-                    void runLyriaGeneration(musicPrompt, musicTitle, musicBpmHint, musicDuration, true)
-                  }
-                  className="skin-accent-btn min-h-[46px] text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-                >
-                  {generatingMusic ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 fill-current" />}
-                  <span>生成并立即演奏</span>
-                </button>
-              </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-56 overflow-y-auto pr-1">
+                    {filteredTemplates.map((tpl) => {
+                      const selected = musicPrompt === tpl.prompt;
+                      return (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          onClick={() => {
+                            setMusicTitle(tpl.title);
+                            setMusicPrompt(tpl.prompt);
+                            setMusicBpmHint(tpl.bpmHint);
+                            setMusicDuration(tpl.defaultDurationSec);
+                          }}
+                          className="skin-card p-2.5 text-left cursor-pointer"
+                          style={{
+                            backgroundColor: activeSkin.ui.surfaceAltBg,
+                            borderColor: selected ? activeSkin.ui.accentHex : activeSkin.ui.borderColor,
+                          }}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-xs font-bold truncate" style={{ color: activeSkin.ui.textPrimary }}>
+                              {tpl.title}
+                            </span>
+                            {tpl.hasLyrics && (
+                              <span
+                                className="text-[9px] font-bold px-1 py-0.5 shrink-0"
+                                style={{
+                                  backgroundColor: activeSkin.ui.accentHex,
+                                  color: activeSkin.ui.accentTextHex,
+                                  borderRadius: '4px',
+                                }}
+                              >
+                                含歌词
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] font-mono-num mt-0.5" style={{ color: activeSkin.ui.textMuted }}>
+                            {tpl.categoryLabel} · {tpl.bpmHint} BPM
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Prompt Editor + Lowest-Tier Gemini Prompt Enhancement Toolbar */}
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-bold" style={{ color: activeSkin.ui.textPrimary }}>
+                        音频提示词与歌词编排
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <label className="inline-flex items-center gap-1 text-[11px] cursor-pointer" style={{ color: activeSkin.ui.textMuted }}>
+                          <input
+                            type="checkbox"
+                            checked={enhanceWithLyrics}
+                            onChange={(e) => setEnhanceWithLyrics(e.target.checked)}
+                          />
+                          <span>含人声歌词</span>
+                        </label>
+                        <button
+                          type="button"
+                          data-testid="enhance-prompt-btn"
+                          disabled={enhancingPrompt || !musicPrompt.trim()}
+                          onClick={() => void handleEnhancePrompt()}
+                          className="skin-btn h-8 px-2.5 text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                          style={{
+                            backgroundColor: activeSkin.ui.surfaceAltBg,
+                            borderColor: activeSkin.ui.accentHex,
+                            color: activeSkin.ui.accentHex,
+                          }}
+                        >
+                          {enhancingPrompt ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Wand2 className="w-3.5 h-3.5" />
+                          )}
+                          <span>AI 增强提示词 (3.1 Flash-Lite)</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <textarea
+                      rows={4}
+                      data-testid="music-prompt-input"
+                      value={musicPrompt}
+                      onChange={(e) => setMusicPrompt(e.target.value)}
+                      placeholder="输入乐器、风格、情绪、节奏或 [Verse]/[Chorus] 歌词结构..."
+                      className="skin-btn w-full p-3 text-xs sm:text-sm outline-none resize-y"
+                      style={{
+                        backgroundColor: activeSkin.ui.surfaceAltBg,
+                        borderColor: activeSkin.ui.borderColor,
+                        color: activeSkin.ui.textPrimary,
+                      }}
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={generatingMusic || !musicPrompt.trim()}
+                      onClick={() =>
+                        void runLyriaGeneration(musicPrompt, musicTitle, musicBpmHint, musicDuration, false)
+                      }
+                      className="skin-btn min-h-[46px] text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                      style={{
+                        backgroundColor: activeSkin.ui.surfaceAltBg,
+                        borderColor: activeSkin.ui.accentHex,
+                        color: activeSkin.ui.accentHex,
+                      }}
+                    >
+                      {generatingMusic ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+                      <span>生成并保存到曲库</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={generatingMusic || !musicPrompt.trim()}
+                      onClick={() =>
+                        void runLyriaGeneration(musicPrompt, musicTitle, musicBpmHint, musicDuration, true)
+                      }
+                      className="skin-accent-btn min-h-[46px] text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                    >
+                      {generatingMusic ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 fill-current" />}
+                      <span>生成并立即演奏</span>
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {/* MODE B: TWO-STAGE MULTIMODAL AI AUDIO REMIX */}
+              {musicComposeMode === 'remix' && (
+                <div className="space-y-3" data-testid="ai-remix-panel">
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-bold block" style={{ color: activeSkin.ui.textPrimary }}>
+                      选择要再创作的现有曲目（AI 将听取原曲音频并重编）：
+                    </label>
+                    <select
+                      value={remixSourceId}
+                      onChange={(e) => setRemixSourceId(e.target.value)}
+                      className="skin-btn w-full h-10 px-3 text-xs sm:text-sm font-semibold outline-none"
+                      style={{
+                        backgroundColor: activeSkin.ui.surfaceAltBg,
+                        borderColor: activeSkin.ui.borderColor,
+                        color: activeSkin.ui.textPrimary,
+                      }}
+                    >
+                      {stages.map((st) => (
+                        <option key={st.id} value={st.id}>
+                          {st.title} ({st.bpm} BPM · {Math.round(st.durationSec)}s)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {REMIX_DIRECTION_PRESETS.map((rp) => (
+                      <button
+                        key={rp.label}
+                        type="button"
+                        onClick={() => setRemixDirection(rp.dir)}
+                        className="skin-btn h-8 px-2.5 text-xs font-semibold cursor-pointer"
+                        style={{
+                          backgroundColor: activeSkin.ui.surfaceAltBg,
+                          borderColor: activeSkin.ui.borderColor,
+                          color: activeSkin.ui.textPrimary,
+                        }}
+                      >
+                        {rp.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <textarea
+                    rows={3}
+                    value={remixDirection}
+                    onChange={(e) => setRemixDirection(e.target.value)}
+                    placeholder="描述你希望如何再创作这首曲子（例如：保留主旋律但改为赛博朋克电音或国风交响）..."
+                    className="skin-btn w-full p-3 text-xs sm:text-sm outline-none resize-none"
+                    style={{
+                      backgroundColor: activeSkin.ui.surfaceAltBg,
+                      borderColor: activeSkin.ui.borderColor,
+                      color: activeSkin.ui.textPrimary,
+                    }}
+                  />
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={generatingMusic || stages.length === 0}
+                      onClick={() => void handleRunAiAudioRemix(false)}
+                      className="skin-btn min-h-[46px] text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                      style={{
+                        backgroundColor: activeSkin.ui.surfaceAltBg,
+                        borderColor: activeSkin.ui.accentHex,
+                        color: activeSkin.ui.accentHex,
+                      }}
+                    >
+                      {generatingMusic ? <Loader2 className="w-4 h-4 animate-spin" /> : <GitBranch className="w-4 h-4" />}
+                      <span>AI 听音再创作并入库</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={generatingMusic || stages.length === 0}
+                      onClick={() => void handleRunAiAudioRemix(true)}
+                      className="skin-accent-btn min-h-[46px] text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                    >
+                      {generatingMusic ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 fill-current" />}
+                      <span>AI 再创作并立即演奏</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* MODE C: IMAGE-TO-MUSIC (LYRIA 3.5 MULTIMODAL INPUT) */}
+              {musicComposeMode === 'image' && (
+                <div className="space-y-3" data-testid="ai-image-music-panel">
+                  <input
+                    ref={imageInputRef}
+                    type="file"
+                    accept="image/*,.jpg,.jpeg,.png,.webp"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => void handleSelectImages(e)}
+                  />
+
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs" style={{ color: activeSkin.ui.textMuted }}>
+                      上传 1~4 张风景、插画或写真，Lyria 3.5 将直接读取画面意境作曲
+                    </div>
+                    <button
+                      type="button"
+                      disabled={uploadedImages.length >= 4}
+                      onClick={() => imageInputRef.current?.click()}
+                      className="skin-btn h-9 px-3 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      style={{
+                        backgroundColor: activeSkin.ui.surfaceAltBg,
+                        borderColor: activeSkin.ui.accentHex,
+                        color: activeSkin.ui.accentHex,
+                      }}
+                    >
+                      <ImagePlus className="w-4 h-4" />
+                      <span>选择图片 ({uploadedImages.length}/4)</span>
+                    </button>
+                  </div>
+
+                  {uploadedImages.length > 0 && (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      {uploadedImages.map((img, idx) => (
+                        <div
+                          key={`${img.name}-${idx}`}
+                          className="relative aspect-square overflow-hidden border-solid"
+                          style={{
+                            borderColor: activeSkin.ui.borderColor,
+                            borderWidth: `${activeSkin.ui.borderWidthPx}px`,
+                            borderRadius: `${Math.min(10, activeSkin.ui.borderRadiusPx)}px`,
+                          }}
+                        >
+                          <img src={img.previewUrl} alt={img.name} className="w-full h-full object-cover" />
+                          <button
+                            type="button"
+                            aria-label="移除图片"
+                            onClick={() =>
+                              setUploadedImages((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="absolute top-1 right-1 w-6 h-6 rounded-full bg-black/70 text-white flex items-center justify-center cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <textarea
+                    rows={3}
+                    value={musicPrompt}
+                    onChange={(e) => setMusicPrompt(e.target.value)}
+                    placeholder="可选补充文字引导（例如：为这张落日照片创作一段温暖且节奏感强烈的城市流行曲）..."
+                    className="skin-btn w-full p-3 text-xs sm:text-sm outline-none resize-none"
+                    style={{
+                      backgroundColor: activeSkin.ui.surfaceAltBg,
+                      borderColor: activeSkin.ui.borderColor,
+                      color: activeSkin.ui.textPrimary,
+                    }}
+                  />
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={generatingMusic || uploadedImages.length === 0}
+                      onClick={() =>
+                        void runLyriaGeneration(
+                          musicPrompt,
+                          musicTitle || '图片灵感音律',
+                          musicBpmHint,
+                          musicDuration,
+                          false,
+                          {
+                            images: uploadedImages.map(({ mimeType, dataBase64 }) => ({
+                              mimeType,
+                              dataBase64,
+                            })),
+                          },
+                        )
+                      }
+                      className="skin-btn min-h-[46px] text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                      style={{
+                        backgroundColor: activeSkin.ui.surfaceAltBg,
+                        borderColor: activeSkin.ui.accentHex,
+                        color: activeSkin.ui.accentHex,
+                      }}
+                    >
+                      {generatingMusic ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+                      <span>基于图片生成并入库</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={generatingMusic || uploadedImages.length === 0}
+                      onClick={() =>
+                        void runLyriaGeneration(
+                          musicPrompt,
+                          musicTitle || '图片灵感音律',
+                          musicBpmHint,
+                          musicDuration,
+                          true,
+                          {
+                            images: uploadedImages.map(({ mimeType, dataBase64 }) => ({
+                              mimeType,
+                              dataBase64,
+                            })),
+                          },
+                        )
+                      }
+                      className="skin-accent-btn min-h-[46px] text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                    >
+                      {generatingMusic ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 fill-current" />}
+                      <span>基于图片生成并演奏</span>
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {musicStageNote && (
                 <div className="text-xs font-medium" style={{ color: activeSkin.ui.accentHex }}>

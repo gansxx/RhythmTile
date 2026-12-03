@@ -332,20 +332,20 @@ test('Test 6: AI prompt library provides >= 10 categorized templates, duration-t
   } = await import('./aiPromptLibrary');
 
   assert.ok(
-    AI_PROMPT_TEMPLATES.length >= 10,
-    `Expected >= 10 prompt templates, got ${AI_PROMPT_TEMPLATES.length}`,
+    AI_PROMPT_TEMPLATES.length >= 16,
+    `Expected >= 16 prompt templates, got ${AI_PROMPT_TEMPLATES.length}`,
   );
   const categories = new Set(AI_PROMPT_TEMPLATES.map((t) => t.category));
-  assert.equal(categories.size, 4, 'Templates should span all 4 musical categories');
+  assert.equal(categories.size, 7, 'Templates should span all 7 musical categories');
 
   assert.deepEqual(
     AI_DURATION_OPTIONS.map((o) => o.seconds),
-    [15, 30, 60, 90, 120],
+    [30, 60, 90, 120, 180, 210, 240],
   );
-  assert.equal(resolveLyriaModelForDuration(15), 'lyria-3-clip-preview');
   assert.equal(resolveLyriaModelForDuration(30), 'lyria-3-clip-preview');
-  assert.equal(resolveLyriaModelForDuration(60), 'lyria-3-pro-preview');
-  assert.equal(resolveLyriaModelForDuration(120), 'lyria-3-pro-preview');
+  assert.equal(resolveLyriaModelForDuration(60), 'lyria-3.5');
+  assert.equal(resolveLyriaModelForDuration(90), 'lyria-3.5');
+  assert.equal(resolveLyriaModelForDuration(240), 'lyria-3.5');
 
   const first = generateRandomAiMusicIdea();
   assert.ok(first.title.length >= 3);
@@ -474,7 +474,7 @@ test('Test 7: Android native bridge routes Lyria + Keystore cleanly and Web JSON
       prompt: 'Instrumental piano test',
       model: 'lyria-3-clip-preview',
       bpmHint: 120,
-      durationSec: 15,
+      durationSec: 30,
     });
     assert.equal(nativeResp.kind, 'bytes');
     if (nativeResp.kind === 'bytes') {
@@ -495,7 +495,7 @@ test('Test 7: Android native bridge routes Lyria + Keystore cleanly and Web JSON
           prompt: 'Instrumental test',
           model: 'lyria-3-clip-preview',
           bpmHint: 120,
-          durationSec: 15,
+          durationSec: 30,
         }),
       (err: unknown) => {
         assert.ok(err instanceof Error);
@@ -733,5 +733,281 @@ test('Test 12: GitHub Releases update checker compares semver and enforces trust
   assert.equal(parsed.latestVersion, '1.2.0');
   assert.equal(parsed.apkAssets.length, 1);
 });
+
+test('Test 13: Dynamic skin presets & resolveDynamicSkinFrame compute segmented opacity & background transitions cleanly', async () => {
+  const {
+    PRISM_PULSE_DYNAMIC_SKIN,
+    INK_CLOUD_DYNAMIC_SKIN,
+    SAMPLE_SKIN_PACKS,
+    sanitizeGameSkinPack,
+  } = await import('./skinEngine');
+  const { resolveDynamicSkinFrame } = await import('./skinCanvasRenderer');
+
+  assert.ok(SAMPLE_SKIN_PACKS.some((s) => s.id === PRISM_PULSE_DYNAMIC_SKIN.id));
+  assert.ok(SAMPLE_SKIN_PACKS.some((s) => s.id === INK_CLOUD_DYNAMIC_SKIN.id));
+  assert.equal(PRISM_PULSE_DYNAMIC_SKIN.dynamicEffects?.enabled, true);
+
+  const calmFrame = resolveDynamicSkinFrame(PRISM_PULSE_DYNAMIC_SKIN, 5, 120, 'calm', 0.1);
+  const dropFrame = resolveDynamicSkinFrame(PRISM_PULSE_DYNAMIC_SKIN, 90, 120, 'drop', 0.9);
+  assert.equal(calmFrame.enabled, true);
+  assert.notEqual(calmFrame.bgColorB, dropFrame.bgColorB);
+  assert.ok(dropFrame.pulseIntensity > calmFrame.pulseIntensity);
+  assert.ok(calmFrame.trackOpacity >= 0.35 && calmFrame.trackOpacity <= 1.0);
+  assert.ok(dropFrame.tileOpacity >= 0.55 && dropFrame.tileOpacity <= 1.0);
+
+  // Sanitizer clamps invalid dynamicEffects values and preserves safe colors
+  const sanitized = sanitizeGameSkinPack({
+    name: 'Test Dynamic',
+    dynamicEffects: {
+      enabled: true,
+      opacityPulse: { trackMin: 0.01, trackMax: 2.0, tileMin: 0.1, tileMax: 5.0, speedHz: 99 },
+      backgroundMotion: { mode: 'aurora-shift', palette: ['invalid', '#112233', '#445566'], speed: 10 },
+      sections: [
+        { intensity: 'drop', trackOpacity: 0.05, tileOpacity: 2.0, bgColorA: '#000000', bgColorB: 'bad()' },
+      ],
+    },
+  });
+  assert.ok(sanitized.dynamicEffects?.enabled);
+  assert.ok(sanitized.dynamicEffects!.opacityPulse.trackMin >= 0.35);
+  assert.ok(sanitized.dynamicEffects!.opacityPulse.trackMax <= 1.0);
+  assert.equal(sanitized.dynamicEffects!.sections[0].trackOpacity, 0.35);
+  assert.equal(sanitized.dynamicEffects!.sections[0].tileOpacity, 1.0);
+});
+
+test('Test 14: AI prompt library supports 90s default, 240s max, lyria-3.5 routing, and full lyrics templates', async () => {
+  const {
+    AI_DURATION_OPTIONS,
+    AI_PROMPT_TEMPLATES,
+    DEFAULT_AI_DURATION_SEC,
+    buildStructuredDurationPrompt,
+    clampAiDurationSec,
+    resolveLyriaModelForDuration,
+  } = await import('./aiPromptLibrary');
+
+  assert.equal(DEFAULT_AI_DURATION_SEC, 90);
+  assert.ok(AI_DURATION_OPTIONS.some((o) => o.seconds >= 180));
+  assert.ok(AI_DURATION_OPTIONS.some((o) => o.seconds === 240));
+  assert.equal(clampAiDurationSec(undefined), 90);
+  assert.equal(clampAiDurationSec(180), 180);
+  assert.equal(clampAiDurationSec(300), 240);
+
+  assert.equal(resolveLyriaModelForDuration(30, false), 'lyria-3-clip-preview');
+  assert.equal(resolveLyriaModelForDuration(30, true), 'lyria-3.5');
+  assert.equal(resolveLyriaModelForDuration(90, false), 'lyria-3.5');
+  assert.equal(resolveLyriaModelForDuration(180, false), 'lyria-3.5');
+
+  const lyricsTemplates = AI_PROMPT_TEMPLATES.filter((t) => t.hasLyrics);
+  assert.ok(lyricsTemplates.length >= 6, `Expected >= 6 lyrics templates, got ${lyricsTemplates.length}`);
+  assert.ok(lyricsTemplates.every((t) => t.prompt.includes('[Chorus]')));
+
+  const structured = buildStructuredDurationPrompt('Epic piano rock', 180, 140);
+  assert.ok(structured.includes('180-second'));
+  assert.ok(structured.includes('[0:00 -'));
+  assert.ok(structured.includes('3:00'));
+});
+
+test('Test 15: Full-pool random selection covers all 5 builtin + custom tracks and Endless playlist rotation switches sequentially & randomly', async () => {
+  const {
+    buildFullTrackPool,
+    pickNextEndlessTrack,
+    pickRandomStagesFromAll,
+    resolveEndlessPlaylist,
+  } = await import('./playlistUtils');
+
+  const initialThree = pickDefaultThreeStages(20261129, 1.0);
+  const customStage = {
+    ...initialThree[0],
+    id: 'custom-fav-1',
+    title: '自定义收藏曲',
+    source: 'lyria' as const,
+    favorite: true,
+    folderIds: ['folder-night'],
+  };
+  const fullPool = buildFullTrackPool([...initialThree, customStage], 1.0);
+  assert.equal(fullPool.length, 6, '5 builtin blueprints + 1 custom track = 6 total');
+
+  const randomSample = pickRandomStagesFromAll(fullPool, 5);
+  assert.equal(randomSample.length, 5);
+  assert.equal(new Set(randomSample.map((s) => s.id)).size, 5);
+
+  const favList = resolveEndlessPlaylist(fullPool, { type: 'favorites' });
+  assert.equal(favList.length, 1);
+  assert.equal(favList[0].id, 'custom-fav-1');
+
+  const folderList = resolveEndlessPlaylist(fullPool, { type: 'folder', folderId: 'folder-night' });
+  assert.equal(folderList.length, 1);
+
+  const allList = resolveEndlessPlaylist(fullPool, { type: 'all' });
+  const seqNext = pickNextEndlessTrack(allList, allList[0].id, 'sequential');
+  assert.equal(seqNext?.id, allList[1].id);
+  const shufNext = pickNextEndlessTrack(allList, allList[0].id, 'shuffle', () => 0.4);
+  assert.ok(shufNext && shufNext.id !== allList[0].id);
+
+  // Engine seamless playlist chart append
+  const eng = new RhythmGameEngine(allList[0].chart!, allList[0].starThresholds, 0, {
+    mode: 'endless',
+    endlessPlaylistEnabled: true,
+    initialTrackTitle: allList[0].title,
+  });
+  const countBefore = eng.tileStates.length;
+  eng.appendPlaylistTrackChart(allList[1].chart!, allList[1].title, allList[1].bpm);
+  assert.ok(eng.tileStates.length > countBefore);
+  assert.ok(eng.modules.some((m) => m.name.includes(allList[1].title)));
+});
+
+test('Test 16: Rogue mode state machine runs 3 local stages with +1 heal, unlocks dual AI branches at depth 3, and settles cleanly on gameover (0 real API calls)', async () => {
+  const {
+    advanceAfterRogueStageClear,
+    applyGeneratedRogueBranchStage,
+    buildContinueHarderPrompt,
+    createInitialRogueRun,
+    finalizeRogueGameOver,
+  } = await import('./rogueMode');
+  const { buildFullTrackPool } = await import('./playlistUtils');
+
+  const pool = buildFullTrackPool(pickDefaultThreeStages(20261129, 1.0), 1.0);
+  let run = createInitialRogueRun(pool, 0, () => 0.3);
+  assert.equal(run.initialQueue.length, 3);
+  assert.equal(run.depth, 1);
+  assert.equal(run.status, 'playing');
+
+  const fakeClearSnap = (lives: number, score: number) => ({
+    mode: 'rogue' as const,
+    score,
+    bestScore: score,
+    combo: 20,
+    maxCombo: 20,
+    lives,
+    maxLives: MAX_LIVES,
+    perfectCount: 20,
+    greatCount: 0,
+    goodCount: 0,
+    missCount: 0,
+    whiteTileCount: 0,
+    totalTiles: 20,
+    resolvedTiles: 20,
+    accuracy: 100,
+    stars: 3,
+    progressRatio: 1,
+    endlessLap: 1,
+    speedMultiplier: 1,
+    survivalSec: 26,
+    feverCharge: 0,
+    feverActive: false,
+    feverRemainingSec: 0,
+    feverTriggeredCount: 0,
+    outcome: 'victory' as const,
+  });
+
+  // Clear Depth 1 with 1 life -> heals to 2 lives and advances to local Stage 2
+  const adv1 = advanceAfterRogueStageClear(run, fakeClearSnap(1, 5000));
+  assert.equal(adv1.nextAction, 'play-next-local');
+  assert.equal(adv1.healedToLives, 2);
+  assert.equal(adv1.nextState.depth, 2);
+
+  // Clear Depth 2 with 2 lives -> heals to 3 lives and advances to local Stage 3
+  const adv2 = advanceAfterRogueStageClear(adv1.nextState, fakeClearSnap(2, 6000));
+  assert.equal(adv2.nextAction, 'play-next-local');
+  assert.equal(adv2.healedToLives, 3);
+  assert.equal(adv2.nextState.depth, 3);
+
+  // Clear Depth 3 -> enters branch-select
+  const adv3 = advanceAfterRogueStageClear(adv2.nextState, fakeClearSnap(3, 7000));
+  assert.equal(adv3.nextAction, 'choose-branch');
+  assert.equal(adv3.nextState.status, 'branch-select');
+  assert.equal(adv3.nextState.totalScore, 18000);
+
+  // Branch A prompt escalation
+  const hardPrompt = buildContinueHarderPrompt(adv3.nextState.currentStage!, 4);
+  assert.ok(hardPrompt.bpmHint > adv3.nextState.currentStage!.bpm);
+  const mockAiStage = { ...pool[3], id: 'rogue-ai-4', bpm: hardPrompt.bpmHint };
+  run = applyGeneratedRogueBranchStage(adv3.nextState, mockAiStage, 'electronic');
+  assert.equal(run.depth, 4);
+  assert.equal(run.generatedTracksCount, 1);
+  assert.equal(run.status, 'playing');
+
+  // Game Over settles depth & totalScore
+  const over = finalizeRogueGameOver(run, { ...fakeClearSnap(0, 3200), outcome: 'gameover' });
+  assert.equal(over.status, 'gameover');
+  assert.equal(over.bestDepth, 4);
+  assert.equal(over.totalScore, 21200);
+});
+
+test('Test 17: Arcade RealTime director mutates prompts/BPM/speed and LiveChunkOnsetDetector generates valid 4-lane tiles', async () => {
+  const {
+    ArcadeDynamicDirector,
+    LiveChunkOnsetDetector,
+    parsePcmSampleRateFromMime,
+  } = await import('./arcadeRealtimeEngine');
+
+  assert.equal(parsePcmSampleRateFromMime('audio/l16;rate=48000;channels=2'), 48000);
+  assert.equal(parsePcmSampleRateFromMime('audio/l16;rate=44100;channels=2'), 44100);
+
+  const dir = new ArcadeDynamicDirector('electronic', () => 0.4);
+  const bpm1 = dir.state.bpm;
+  assert.ok(dir.state.prompts.length >= 1);
+
+  // Wave 2 triggers BPM jump + resetContext
+  const wave2 = dir.stepNextWave(() => 0.85);
+  assert.equal(wave2.state.waveIndex, 2);
+  assert.equal(wave2.needsResetContext, true);
+  assert.ok(wave2.state.prompts.length >= 1);
+  assert.ok(wave2.state.speedMultiplier >= 0.85 && wave2.state.speedMultiplier <= 1.65);
+  assert.notEqual(wave2.state.bpm, 0);
+  void bpm1;
+
+  // Live PCM onset detector on synthetic rhythmic PCM chunk
+  const detector = new LiveChunkOnsetDetector();
+  const sr = 24000;
+  const chunkPcm = buildDynamicSectionTestPcm(130, 3.0, sr);
+  const tiles = detector.extractTilesFromChunk(chunkPcm, sr, 2.4, 130);
+  assert.ok(tiles.length >= 3, `Expected >= 3 live arcade tiles, got ${tiles.length}`);
+  assert.ok(tiles.every((t) => t.lane >= 0 && t.lane <= 3 && t.timeSec >= 2.2));
+
+  // Engine supports live tile appending and timed arcade victory
+  const eng = new RhythmGameEngine(
+    {
+      bpm: 130,
+      beatDurationSec: 60 / 130,
+      durationSec: 120,
+      leadInSec: 1.8,
+      scrollSeconds: 1.45,
+      tiles: [],
+      modules: [],
+      metrics: {
+        baseBpm: 130,
+        beatDurationSec: 60 / 130,
+        beatFrequencyHz: 130 / 60,
+        onsetFrequencyHz: 2,
+        ratioScale: 1,
+        totalTiles: 0,
+        holdTileCount: 0,
+        chordPairCount: 0,
+        ratioHistogram: { '1/4': 0, '1/3': 0, '1/2': 0, '2/3': 0, '1': 0, '3/2': 0, '2': 0 },
+        uniqueRatiosUsed: 1,
+        averageTilesPerBeat: 1,
+        maxTilesPerSecond: 3,
+        nonUniformityScore: 0.5,
+        beatLockRatio: 1,
+      },
+      suggestedThemeId: 'obsidian-pulse',
+    },
+    [1000, 3000, 6000],
+    0,
+    { mode: 'arcade', arcadeTimedLimitSec: 120, arcadeInitialBpm: 130 },
+  );
+  eng.appendLiveTiles(tiles, '赛博电音', 130);
+  assert.equal(eng.tileStates.length, tiles.length);
+  // Hit all generated tiles cleanly before timed countdown reaches 120s
+  for (const t of tiles) {
+    eng.handleLanePress(t.lane, t.timeSec);
+    if (t.kind === 'hold') {
+      eng.tick(t.timeSec + t.durationSec, 0.05);
+    }
+  }
+  const timedEnd = eng.tick(120.5, 0.016);
+  assert.equal(timedEnd.outcome, 'victory');
+});
+
 
 

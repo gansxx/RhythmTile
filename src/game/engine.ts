@@ -6,6 +6,7 @@ import type {
   PlayMode,
   RatioScalePreset,
   RhythmModule,
+  RhythmTile,
   RunStatsSnapshot,
   TileRuntimeState,
 } from './types';
@@ -40,12 +41,20 @@ export interface EngineTickResult {
   activeModuleIndex: number;
   outcome: 'playing' | 'victory' | 'gameover';
   lapAdvancedTo?: number;
+  needPlaylistNextTrack?: number;
 }
 
 export interface RhythmEngineOptions {
   mode?: PlayMode;
   analysis?: AudioAnalysisResult;
   ratioScale?: RatioScalePreset;
+  initialLives?: number;
+  rogueDepth?: number;
+  endlessPlaylistEnabled?: boolean;
+  initialTrackTitle?: string;
+  arcadeTimedLimitSec?: number;
+  arcadeInitialBpm?: number;
+  arcadeInitialStyleLabel?: string;
 }
 
 export class RhythmGameEngine {
@@ -82,15 +91,24 @@ export class RhythmGameEngine {
   private heldLaneTile: Array<TileRuntimeState | null> = [null, null, null, null];
   private scanStartIdx = 0;
 
-  // Endless mode dynamic lap generation state
+  // Endless mode dynamic lap & playlist rotation state
   private readonly analysis?: AudioAnalysisResult;
   private readonly baseRatioScale: RatioScalePreset;
+  private readonly endlessPlaylistEnabled: boolean;
   private endlessGeneratedLaps = 1;
   private endlessGeneratedUntilSec = 0;
   private endlessLapEndTimes: number[] = [];
   private endlessLastLane = 0;
   private endlessTileCounter = 0;
   private lastLapDamaged = false;
+  private playlistTrackTitles: string[] = [];
+  private requestedNextForLap = 1;
+
+  // Rogue & Arcade live state
+  public readonly rogueDepth?: number;
+  public readonly arcadeTimedLimitSec?: number;
+  public arcadeBpm: number;
+  public arcadeStyleLabel: string;
 
   constructor(
     chart: GeneratedRhythmChart,
@@ -104,6 +122,14 @@ export class RhythmGameEngine {
     this.mode = options.mode ?? 'stage';
     this.analysis = options.analysis;
     this.baseRatioScale = options.ratioScale ?? chart.metrics.ratioScale ?? 1.0;
+    this.endlessPlaylistEnabled = Boolean(options.endlessPlaylistEnabled);
+    this.rogueDepth = options.rogueDepth;
+    this.arcadeTimedLimitSec = options.arcadeTimedLimitSec;
+    this.arcadeBpm = options.arcadeInitialBpm ?? chart.bpm ?? 124;
+    this.arcadeStyleLabel = options.arcadeInitialStyleLabel ?? '实时街机流';
+    if (typeof options.initialLives === 'number') {
+      this.lives = Math.max(1, Math.min(MAX_LIVES, Math.round(options.initialLives)));
+    }
     this.modules = chart.modules.map((m) => ({ ...m }));
     this.tileStates = chart.tiles.map((tile) => ({
       tile,
@@ -121,21 +147,124 @@ export class RhythmGameEngine {
     this.endlessLapEndTimes = [this.endlessGeneratedUntilSec];
     this.endlessLastLane = lastTile ? lastTile.lane : 0;
     this.endlessTileCounter = chart.tiles.length;
+    if (options.initialTrackTitle) {
+      this.playlistTrackTitles = [options.initialTrackTitle];
+    }
 
     if (this.mode === 'endless' && this.modules.length > 0) {
       this.modules[0] = {
         ...this.modules[0],
-        name: `无尽第 1 轮 · ${this.modules[0].name.replace(/^模块 \d+ · /, '')}`,
+        name: `无尽第 1 轮 · ${options.initialTrackTitle || this.modules[0].name.replace(/^模块 \d+ · /, '')}`,
       };
+    } else if (this.mode === 'arcade' && this.modules.length === 0) {
+      this.modules.push({
+        index: 0,
+        name: `街机实时 · ${this.arcadeStyleLabel}`,
+        intensity: 'groove',
+        startSec: 0,
+        endSec: 9999,
+        dominantRatios: ['1/2', '1'],
+        ratioSignatureLabel: '实时流式节拍',
+        tileCount: 0,
+        meanEnergy: 0.7,
+        speedMultiplier: 1.0,
+        onsetFrequencyHz: 2.0,
+        tilesPerSecond: 2.0,
+      });
     }
   }
 
   public getCurrentScrollSeconds(): number {
-    if (this.mode !== 'endless') return this.chart.scrollSeconds;
-    // Gradually tighten tile fall duration as endless laps climb (bounded for readability)
+    if (this.mode !== 'endless' && this.mode !== 'arcade') return this.chart.scrollSeconds;
+    // Gradually tighten tile fall duration as endless laps or arcade BPM climb (bounded for readability)
     return Number(
       Math.max(0.68, this.chart.scrollSeconds / this.currentSpeedFactor).toFixed(3),
     );
+  }
+
+  public setLiveSpeedFactor(factor: number): void {
+    this.currentSpeedFactor = Number(Math.max(0.8, Math.min(1.8, factor)).toFixed(2));
+  }
+
+  /**
+   * Appends the next playlist track's chart seamlessly onto the Endless Mode timeline.
+   */
+  public appendPlaylistTrackChart(
+    nextChart: GeneratedRhythmChart,
+    trackTitle: string,
+    _nextBpm?: number,
+  ): { lapNumber: number; startTimeSec: number } {
+    const nextLap = this.endlessGeneratedLaps + 1;
+    const startTimeSec = this.endlessGeneratedUntilSec + 0.85;
+    const leadOffset = nextChart.leadInSec;
+    const baseModIdx = this.modules.length;
+
+    const shiftedModules = nextChart.modules.map((m, idx) => ({
+      ...m,
+      index: baseModIdx + idx,
+      name: `无尽第 ${nextLap} 轮 · ${trackTitle}`,
+      startSec: startTimeSec + Math.max(0, m.startSec - leadOffset),
+      endSec: startTimeSec + Math.max(0.5, m.endSec - leadOffset),
+    }));
+    for (const mod of shiftedModules) {
+      this.modules.push(mod);
+    }
+
+    let maxEnd = startTimeSec + Math.max(8, nextChart.durationSec - leadOffset);
+    for (const srcTile of nextChart.tiles) {
+      this.endlessTileCounter++;
+      const shiftedTime = Number((startTimeSec + Math.max(0, srcTile.timeSec - leadOffset)).toFixed(3));
+      const tile: RhythmTile = {
+        ...srcTile,
+        id: `pl-${nextLap}-${this.endlessTileCounter}`,
+        timeSec: shiftedTime,
+        moduleIndex: baseModIdx + Math.max(0, srcTile.moduleIndex),
+      };
+      this.tileStates.push({
+        tile,
+        hit: false,
+        holding: false,
+        holdCompleted: false,
+        holdProgress: 0,
+        missed: false,
+      });
+      maxEnd = Math.max(maxEnd, shiftedTime + Math.max(nextChart.beatDurationSec, tile.durationSec));
+    }
+
+    this.endlessGeneratedLaps = nextLap;
+    this.endlessGeneratedUntilSec = maxEnd;
+    this.endlessLapEndTimes.push(maxEnd);
+    this.playlistTrackTitles.push(trackTitle);
+
+    return { lapNumber: nextLap, startTimeSec };
+  }
+
+  /**
+   * Appends streaming rhythm tiles generated from live Lyria RealTime audio chunks.
+   */
+  public appendLiveTiles(
+    tiles: RhythmTile[],
+    styleLabel: string,
+    liveBpm: number,
+  ): void {
+    this.arcadeStyleLabel = styleLabel;
+    this.arcadeBpm = liveBpm;
+    if (this.modules.length > 0) {
+      this.modules[0] = {
+        ...this.modules[0],
+        name: `${styleLabel} · ${liveBpm} BPM`,
+      };
+    }
+    for (const tile of tiles) {
+      this.tileStates.push({
+        tile,
+        hit: false,
+        holding: false,
+        holdCompleted: false,
+        holdProgress: 0,
+        missed: false,
+      });
+    }
   }
 
   public getScanStartIndex(): number {
@@ -250,7 +379,8 @@ export class RhythmGameEngine {
       }
     }
 
-    const endlessBonusMult = this.mode === 'endless' ? this.currentSpeedFactor : 1.0;
+    const endlessBonusMult =
+      this.mode === 'endless' || this.mode === 'arcade' ? this.currentSpeedFactor : 1.0;
     const feverMult = this.feverActive ? 2.0 : 1.0;
     const scoreDelta = Math.round(
       basePoints * this.getComboMultiplier() * endlessBonusMult * feverMult,
@@ -294,7 +424,7 @@ export class RhythmGameEngine {
   }
 
   private ensureEndlessBuffer(songTimeSec: number): void {
-    if (this.mode !== 'endless') return;
+    if (this.mode !== 'endless' || this.endlessPlaylistEnabled) return;
     const lookaheadSec = this.getCurrentScrollSeconds() + 6.5;
 
     while (this.endlessGeneratedUntilSec < songTimeSec + lookaheadSec) {
@@ -379,6 +509,7 @@ export class RhythmGameEngine {
     const completedHolds: TileRuntimeState[] = [];
     let scoreDelta = 0;
     let lapAdvancedTo: number | undefined;
+    let needPlaylistNextTrack: number | undefined;
 
     if (this.outcome !== 'playing') {
       return {
@@ -403,7 +534,18 @@ export class RhythmGameEngine {
     }
 
     if (this.mode === 'endless') {
-      this.ensureEndlessBuffer(songTimeSec);
+      if (this.endlessPlaylistEnabled) {
+        const lookaheadSec = this.getCurrentScrollSeconds() + 5.0;
+        if (
+          this.endlessGeneratedUntilSec < songTimeSec + lookaheadSec &&
+          this.requestedNextForLap < this.endlessGeneratedLaps + 1
+        ) {
+          this.requestedNextForLap = this.endlessGeneratedLaps + 1;
+          needPlaylistNextTrack = this.requestedNextForLap;
+        }
+      } else {
+        this.ensureEndlessBuffer(songTimeSec);
+      }
 
       // Detect lap progression for live speed boost & flawless-lap heart recovery
       let computedLap = 1;
@@ -494,8 +636,8 @@ export class RhythmGameEngine {
       }
     }
 
-    // 3. Check victory condition (Stage Mode ONLY — Endless Mode continues indefinitely)
-    if (this.mode === 'stage' && this.outcome === 'playing') {
+    // 3. Check victory condition (Stage / Rogue Mode, or Timed Arcade countdown)
+    if ((this.mode === 'stage' || this.mode === 'rogue') && this.outcome === 'playing') {
       const lastTile = this.chart.tiles[this.chart.tiles.length - 1];
       const endTargetSec = lastTile
         ? lastTile.timeSec + lastTile.durationSec + 0.65
@@ -511,6 +653,14 @@ export class RhythmGameEngine {
       ) {
         this.outcome = 'victory';
       }
+    } else if (
+      this.mode === 'arcade' &&
+      this.outcome === 'playing' &&
+      typeof this.arcadeTimedLimitSec === 'number' &&
+      this.arcadeTimedLimitSec > 0 &&
+      songTimeSec >= this.arcadeTimedLimitSec
+    ) {
+      this.outcome = 'victory';
     }
 
     return {
@@ -520,6 +670,7 @@ export class RhythmGameEngine {
       activeModuleIndex: this.findActiveModuleIndex(songTimeSec),
       outcome: this.outcome,
       lapAdvancedTo,
+      needPlaylistNextTrack,
     };
   }
 
@@ -559,12 +710,22 @@ export class RhythmGameEngine {
         prevEnd + Math.max(10, this.chart.durationSec);
       const lapSpan = Math.max(1, curEnd - prevEnd);
       progressRatio = Math.max(0, Math.min(1, (songTimeSec - prevEnd) / lapSpan));
+    } else if (this.mode === 'arcade') {
+      progressRatio =
+        this.arcadeTimedLimitSec && this.arcadeTimedLimitSec > 0
+          ? Math.max(0, Math.min(1, songTimeSec / this.arcadeTimedLimitSec))
+          : 0.5;
     } else {
       progressRatio = Math.max(
         0,
         Math.min(1, songTimeSec / Math.max(1, this.chart.durationSec)),
       );
     }
+
+    const arcadeTimeRemainingSec =
+      this.mode === 'arcade' && this.arcadeTimedLimitSec && this.arcadeTimedLimitSec > 0
+        ? Math.max(0, Number((this.arcadeTimedLimitSec - songTimeSec).toFixed(1)))
+        : undefined;
 
     return {
       mode: this.mode,
@@ -592,6 +753,17 @@ export class RhythmGameEngine {
       feverRemainingSec: Number(this.feverRemainingSec.toFixed(1)),
       feverTriggeredCount: this.feverTriggeredCount,
       outcome: this.outcome,
+      ...(this.rogueDepth !== undefined ? { rogueDepth: this.rogueDepth } : {}),
+      ...(this.mode === 'arcade'
+        ? {
+            arcadeBpm: this.arcadeBpm,
+            arcadeStyleLabel: this.arcadeStyleLabel,
+            arcadeTimeRemainingSec,
+          }
+        : {}),
+      ...(this.playlistTrackTitles[this.endlessLap - 1]
+        ? { playlistTrackTitle: this.playlistTrackTitles[this.endlessLap - 1] }
+        : {}),
     };
   }
 }

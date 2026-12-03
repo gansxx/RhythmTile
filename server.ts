@@ -2,11 +2,14 @@ import 'dotenv/config';
 import express from 'express';
 import type { Request, Response } from 'express';
 import dns from 'node:dns/promises';
+import http from 'node:http';
 import net from 'node:net';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import { WebSocketServer } from 'ws';
+import { buildStructuredDurationPrompt } from './src/game/aiPromptLibrary';
 import { DECISION_CATEGORY_CRITERIA, MUSIC_CATEGORY_MAP } from './src/game/musicTaxonomy';
 import { SKIN_JSON_SYSTEM_PROMPT, sanitizeGameSkinPack } from './src/game/skinEngine';
 import type { MusicCategoryId } from './src/game/types';
@@ -24,6 +27,7 @@ const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 const ALLOWED_LYRIA_MODELS = new Set([
+  'lyria-3.5',
   'lyria-3-clip-preview',
   'lyria-3-pro-preview',
 ]);
@@ -34,6 +38,8 @@ const ALLOWED_GEMINI_SKIN_MODELS = new Set([
   'gemini-3.5-flash-lite',
   'gemini-4-neon',
 ]);
+
+const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 function isPlaceholderKey(val: string | undefined): boolean {
   if (!val) return true;
@@ -55,13 +61,16 @@ function getServerGeminiApiKey(): { key: string | null; envName: string | null }
   return { key: null, envName: null };
 }
 
-function resolveRequestApiKey(req: Request): {
+function resolveRequestApiKey(req: Request, bodyApiKey?: string): {
   key: string | null;
   source: 'user-header' | 'env' | 'none';
 } {
   const rawHeader = req.header('x-user-gemini-key');
   if (typeof rawHeader === 'string' && !isPlaceholderKey(rawHeader)) {
     return { key: rawHeader.trim(), source: 'user-header' };
+  }
+  if (typeof bodyApiKey === 'string' && !isPlaceholderKey(bodyApiKey)) {
+    return { key: bodyApiKey.trim(), source: 'user-header' };
   }
   const envResult = getServerGeminiApiKey();
   if (envResult.key) {
@@ -92,16 +101,21 @@ function isPrivateOrBlockedIp(ip: string): boolean {
     if (a === 169 && b === 254) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-    if (a >= 224) return true; // Multicast / reserved
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
     return false;
   }
   if (family === 6) {
     const lower = ip.toLowerCase();
     if (lower === '::1' || lower === '::') return true;
-    if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // Unique local
-    if (lower.startsWith('fe8') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb')) {
-      return true; // Link-local
+    if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
+    if (
+      lower.startsWith('fe8') ||
+      lower.startsWith('fe9') ||
+      lower.startsWith('fea') ||
+      lower.startsWith('feb')
+    ) {
+      return true;
     }
     if (lower.startsWith('::ffff:')) {
       return isPrivateOrBlockedIp(lower.slice('::ffff:'.length));
@@ -111,7 +125,9 @@ function isPrivateOrBlockedIp(ip: string): boolean {
   return true;
 }
 
-async function validateOpenAiBaseUrl(rawUrl: string): Promise<{ ok: true; baseUrl: string } | { ok: false; error: string }> {
+async function validateOpenAiBaseUrl(
+  rawUrl: string,
+): Promise<{ ok: true; baseUrl: string } | { ok: false; error: string }> {
   const trimmed = rawUrl.trim().replace(/\/+$/, '');
   let parsed: URL;
   try {
@@ -182,12 +198,60 @@ function extractJsonObjectText(raw: string): Record<string, unknown> {
       return parsed as Record<string, unknown>;
     }
   }
-  throw new Error('AI 返回的内容不是有效的皮肤 JSON 结构。');
+  throw new Error('AI 返回的内容不是有效的 JSON 结构。');
+}
+
+function extractInteractionAudioAndLyrics(interaction: unknown): {
+  audioDataBase64: string;
+  mimeType: string;
+  lyrics: string;
+} {
+  const obj = interaction as {
+    output_audio?: { data?: string; mime_type?: string; mimeType?: string };
+    output_text?: string;
+    steps?: Array<{
+      content?: Array<{
+        type?: string;
+        data?: string;
+        mime_type?: string;
+        mimeType?: string;
+        text?: string;
+      }>;
+    }>;
+  };
+
+  let audioDataBase64 = obj?.output_audio?.data || '';
+  let mimeType = obj?.output_audio?.mime_type || obj?.output_audio?.mimeType || 'audio/mpeg';
+  const lyricsParts: string[] = [];
+
+  if (typeof obj?.output_text === 'string' && obj.output_text.trim()) {
+    lyricsParts.push(obj.output_text.trim());
+  }
+
+  if (Array.isArray(obj?.steps)) {
+    for (const step of obj.steps) {
+      if (!Array.isArray(step?.content)) continue;
+      for (const block of step.content) {
+        if (block?.type === 'audio' && block.data && !audioDataBase64) {
+          audioDataBase64 = block.data;
+          mimeType = block.mime_type || block.mimeType || mimeType;
+        } else if (block?.type === 'text' && block.text && lyricsParts.length === 0) {
+          lyricsParts.push(block.text.trim());
+        }
+      }
+    }
+  }
+
+  return {
+    audioDataBase64,
+    mimeType,
+    lyrics: lyricsParts.join('\n').trim(),
+  };
 }
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     const envInfo = getServerGeminiApiKey();
@@ -199,10 +263,11 @@ async function startServer() {
       envKeyName: envInfo.envName,
       supportedModels: Array.from(ALLOWED_LYRIA_MODELS),
       supportedSkinModels: Array.from(ALLOWED_GEMINI_SKIN_MODELS),
+      realtimeSupported: true,
     });
   });
 
-  // 1. Lyria 3 AI Music Generation
+  // 1. Lyria 3.5 / Lyria 3 AI Music Generation (supports 30s-240s + multimodal images)
   app.post('/api/lyria/generate', async (req: Request, res: Response) => {
     const body = req.body as {
       prompt?: string;
@@ -211,28 +276,48 @@ async function startServer() {
       bpmHint?: number;
       durationSec?: number;
       titleHint?: string;
+      images?: Array<{ mimeType?: string; dataBase64?: string }>;
     };
 
+    const rawImages = Array.isArray(body?.images) ? body.images.slice(0, 4) : [];
+    const validImages: Array<{ mimeType: 'image/jpeg' | 'image/png' | 'image/webp'; dataBase64: string }> = [];
+    for (const img of rawImages) {
+      const mime = typeof img?.mimeType === 'string' ? img.mimeType.trim().toLowerCase() : '';
+      const dataB64 = typeof img?.dataBase64 === 'string' ? img.dataBase64.trim() : '';
+      if (ALLOWED_IMAGE_MIMES.has(mime) && dataB64.length > 0 && dataB64.length <= 8_000_000) {
+        validImages.push({
+          mimeType: mime as 'image/jpeg' | 'image/png' | 'image/webp',
+          dataBase64: dataB64,
+        });
+      }
+    }
+
     const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
-    if (!prompt) {
+    if (!prompt && validImages.length === 0) {
       res.status(400).json({
-        error: '请输入音乐创作提示词，或点击“随机 AI 音乐一键生成”。',
+        error: '请输入音乐创作提示词，或上传灵感图片后再生成。',
         code: 'INVALID_PROMPT',
       });
       return;
     }
 
+    const effectivePrompt =
+      prompt ||
+      'Compose an expressive rhythm game soundtrack inspired by the atmosphere, colors, and story of these images, with clear beat pulse.';
+
     const durationSec =
       typeof body?.durationSec === 'number' && Number.isFinite(body.durationSec)
-        ? Math.max(15, Math.min(120, Math.round(body.durationSec)))
-        : 30;
+        ? Math.max(15, Math.min(240, Math.round(body.durationSec)))
+        : 90;
 
     const defaultModelForDuration =
-      durationSec > 30 ? 'lyria-3-pro-preview' : 'lyria-3-clip-preview';
+      validImages.length > 0 || durationSec > 30 ? 'lyria-3.5' : 'lyria-3-clip-preview';
     const requestedModel =
-      typeof body?.model === 'string' && ALLOWED_LYRIA_MODELS.has(body.model)
-        ? body.model
-        : defaultModelForDuration;
+      validImages.length > 0
+        ? 'lyria-3.5'
+        : typeof body?.model === 'string' && ALLOWED_LYRIA_MODELS.has(body.model)
+          ? body.model
+          : defaultModelForDuration;
 
     const { key: apiKey, source: keySource } = resolveRequestApiKey(req);
     if (!apiKey) {
@@ -245,20 +330,59 @@ async function startServer() {
       return;
     }
 
-    const styleLine =
-      typeof body?.styleHint === 'string' && body.styleHint.trim()
-        ? `Style direction: ${body.styleHint.trim()}. `
-        : '';
-    const bpmLine =
-      typeof body?.bpmHint === 'number' && body.bpmHint >= 70 && body.bpmHint <= 180
-        ? `Target tempo around ${Math.round(body.bpmHint)} BPM with clear rhythmic accents suitable for a piano tiles rhythm game. `
-        : 'Include clear rhythmic phrasing and melodic dynamics suitable for a rhythm game. ';
-    const durationLine = `Target track length: approximately ${durationSec} seconds with a clear intro, rhythmic progression, and natural ending around ${durationSec} seconds. `;
-
-    const fullPrompt = `${durationLine}${styleLine}${bpmLine}${prompt}`;
+    const fullPrompt = buildStructuredDurationPrompt(
+      effectivePrompt,
+      durationSec,
+      body?.bpmHint,
+      body?.styleHint,
+    );
 
     try {
       const ai = createBetaGenAiClient(apiKey);
+      const useInteractions = requestedModel === 'lyria-3.5' || validImages.length > 0;
+
+      if (useInteractions) {
+        const inputPayload =
+          validImages.length > 0
+            ? [
+                { type: 'text' as const, text: fullPrompt },
+                ...validImages.map((img) => ({
+                  type: 'image' as const,
+                  mime_type: img.mimeType,
+                  data: img.dataBase64,
+                })),
+              ]
+            : fullPrompt;
+
+        const interaction = await ai.interactions.create({
+          model: 'lyria-3.5',
+          input: inputPayload as unknown as string,
+        });
+
+        const extracted = extractInteractionAudioAndLyrics(interaction);
+        if (!extracted.audioDataBase64) {
+          res.status(502).json({
+            error: 'Lyria 3.5 未返回有效音频数据，请尝试更换提示词后重试。',
+            code: 'EMPTY_AUDIO_STREAM',
+            model: 'lyria-3.5',
+          });
+          return;
+        }
+
+        res.json({
+          audioDataUrl: `data:${extracted.mimeType};base64,${extracted.audioDataBase64}`,
+          mimeType: extracted.mimeType,
+          lyrics: extracted.lyrics,
+          model: 'lyria-3.5',
+          durationSec,
+          titleHint: typeof body?.titleHint === 'string' ? body.titleHint.trim() : undefined,
+          keySource,
+          prompt: effectivePrompt,
+        });
+        return;
+      }
+
+      // Legacy Lyria 3 Clip / Pro SSE fallback
       const response = await ai.models.generateContentStream({
         model: requestedModel,
         contents: fullPrompt,
@@ -302,7 +426,7 @@ async function startServer() {
         durationSec,
         titleHint: typeof body?.titleHint === 'string' ? body.titleHint.trim() : undefined,
         keySource,
-        prompt,
+        prompt: effectivePrompt,
       });
     } catch (err: unknown) {
       const errorObj = err as { status?: number; message?: string };
@@ -335,6 +459,199 @@ async function startServer() {
         error: `Google Lyria 生成失败：${message}`,
         code: 'LYRIA_ERROR',
       });
+    }
+  });
+
+  // 1b. Prompt Enhancement (defaults to lowest-tier Gemini model: gemini-3.1-flash-lite)
+  app.post('/api/ai/enhance-prompt', async (req: Request, res: Response) => {
+    const body = req.body as {
+      prompt?: string;
+      durationSec?: number;
+      bpmHint?: number;
+      withLyrics?: boolean;
+    };
+    const prompt = typeof body?.prompt === 'string' ? body.prompt.trim().slice(0, 1200) : '';
+    if (!prompt) {
+      res.status(400).json({ error: '请先输入简短提示词再进行增强。', code: 'INVALID_PROMPT' });
+      return;
+    }
+
+    const { key: apiKey } = resolveRequestApiKey(req);
+    if (!apiKey) {
+      res.status(503).json({ error: '未配置 Gemini API Key，无法调用提示词增强。', code: 'API_KEY_MISSING' });
+      return;
+    }
+
+    const durationSec = Math.max(30, Math.min(240, Math.round(Number(body?.durationSec || 90))));
+    const bpmHint = Math.max(70, Math.min(180, Math.round(Number(body?.bpmHint || 120))));
+    const withLyrics = Boolean(body?.withLyrics);
+    const model = 'gemini-3.1-flash-lite';
+
+    try {
+      const ai = createBetaGenAiClient(apiKey);
+      const response = await ai.models.generateContent({
+        model,
+        contents: `Expand and polish this rhythm game music prompt for Google Lyria 3.5 (~${durationSec}s, around ${bpmHint} BPM): "${prompt}"`,
+        config: {
+          systemInstruction: `You are a Google Lyria 3.5 music prompt engineer for a 4-lane piano tiles rhythm game. Enhance the user's idea into a vivid, musically specific prompt with instrumentation, tempo/BPM, rhythmic groove, mood transitions, and structure for ~${durationSec}s. ${
+            withLyrics
+              ? 'Include structured [Verse 1], [Chorus], [Verse 2], [Bridge] lyrics matching the theme and language of the input.'
+              : 'Keep it instrumental with articulate rhythmic accents.'
+          } Return ONLY valid JSON: {"enhancedPrompt":"...","suggestedTitle":"Chinese title <=12 chars","suggestedBpm":70..175}`,
+          responseMimeType: 'application/json',
+          temperature: 0.75,
+        },
+      });
+      const parsed = extractJsonObjectText(response.text || '{}');
+      res.json({
+        enhancedPrompt:
+          typeof parsed.enhancedPrompt === 'string' && parsed.enhancedPrompt.trim()
+            ? parsed.enhancedPrompt.trim()
+            : prompt,
+        suggestedTitle:
+          typeof parsed.suggestedTitle === 'string' ? parsed.suggestedTitle.trim().slice(0, 24) : '',
+        suggestedBpm:
+          typeof parsed.suggestedBpm === 'number' && Number.isFinite(parsed.suggestedBpm)
+            ? Math.max(70, Math.min(175, Math.round(parsed.suggestedBpm)))
+            : bpmHint,
+        model,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '提示词增强失败';
+      res.status(502).json({ error: `提示词增强失败：${msg}`, code: 'ENHANCE_ERROR' });
+    }
+  });
+
+  // 1c. Two-Stage Multimodal AI Remix Blueprint (listens to audio + produces Lyria 3.5 prompt)
+  app.post('/api/ai/remix-blueprint', async (req: Request, res: Response) => {
+    const body = req.body as {
+      sourceTitle?: string;
+      sourceBpm?: number;
+      sourcePrompt?: string;
+      sourceLyrics?: string;
+      remixDirection?: string;
+      targetDurationSec?: number;
+      audioBase64?: string;
+      audioMimeType?: string;
+    };
+
+    const { key: apiKey } = resolveRequestApiKey(req);
+    if (!apiKey) {
+      res.status(503).json({ error: '未配置 Gemini API Key，无法执行 AI 听音 Remix。', code: 'API_KEY_MISSING' });
+      return;
+    }
+
+    const sourceTitle = String(body?.sourceTitle || '原曲').slice(0, 60);
+    const sourceBpm = Math.max(70, Math.min(180, Math.round(Number(body?.sourceBpm || 120))));
+    const remixDirection = String(body?.remixDirection || 'Energetic electronic remix').slice(0, 400);
+    const targetDurationSec = Math.max(30, Math.min(240, Math.round(Number(body?.targetDurationSec || 90))));
+    const audioB64 = typeof body?.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+    const audioMime = typeof body?.audioMimeType === 'string' && body.audioMimeType.trim()
+      ? body.audioMimeType.trim()
+      : 'audio/wav';
+    const usedAudioAnalysis = audioB64.length > 0 && audioB64.length <= 6_000_000;
+
+    const textPrompt = [
+      `Analyze the source track ${usedAudioAnalysis ? '(listen closely to the attached audio)' : ''} and compose a detailed Lyria 3.5 Remix prompt.`,
+      `Source Title: ${sourceTitle}`,
+      `Source BPM: ${sourceBpm}`,
+      body?.sourcePrompt ? `Original Prompt: ${String(body.sourcePrompt).slice(0, 400)}` : '',
+      body?.sourceLyrics ? `Original Lyrics: ${String(body.sourceLyrics).slice(0, 300)}` : '',
+      `Remix Direction: ${remixDirection}`,
+      `Target Duration: ~${targetDurationSec}s`,
+      `Return ONLY JSON: {"remixPrompt":"detailed Lyria 3.5 prompt preserving recognizable melodic/harmonic DNA while re-imagining arrangement in the remix style","suggestedTitle":"Chinese <=14 chars","suggestedBpm":75..175,"styleSummary":"Chinese <=28 chars"}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [
+      { text: textPrompt },
+    ];
+    if (usedAudioAnalysis) {
+      parts.push({ inlineData: { mimeType: audioMime, data: audioB64 } });
+    }
+
+    const model = 'gemini-3.5-flash-lite';
+    try {
+      const ai = createBetaGenAiClient(apiKey);
+      const response = await ai.models.generateContent({
+        model,
+        contents: [{ role: 'user', parts }],
+        config: {
+          systemInstruction: 'You are a master music producer and remix arranger.',
+          responseMimeType: 'application/json',
+          temperature: 0.8,
+        },
+      });
+      const parsed = extractJsonObjectText(response.text || '{}');
+      res.json({
+        remixPrompt:
+          typeof parsed.remixPrompt === 'string' && parsed.remixPrompt.trim()
+            ? parsed.remixPrompt.trim()
+            : remixDirection,
+        suggestedTitle:
+          typeof parsed.suggestedTitle === 'string' && parsed.suggestedTitle.trim()
+            ? parsed.suggestedTitle.trim().slice(0, 28)
+            : `${sourceTitle} · AI Remix`,
+        suggestedBpm:
+          typeof parsed.suggestedBpm === 'number' && Number.isFinite(parsed.suggestedBpm)
+            ? Math.max(75, Math.min(175, Math.round(parsed.suggestedBpm)))
+            : sourceBpm,
+        styleSummary:
+          typeof parsed.styleSummary === 'string' && parsed.styleSummary.trim()
+            ? parsed.styleSummary.trim().slice(0, 40)
+            : 'AI 听音重编',
+        usedAudioAnalysis,
+        model,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'AI Remix 分析失败';
+      res.status(502).json({ error: `AI Remix 分析失败：${msg}`, code: 'REMIX_ANALYSIS_ERROR' });
+    }
+  });
+
+  // 1d. Rogue Contrasting Style Idea Generator (gemini-3.1-flash-lite)
+  app.post('/api/ai/rogue-idea', async (req: Request, res: Response) => {
+    const body = req.body as { avoidStyles?: string; depth?: number };
+    const { key: apiKey } = resolveRequestApiKey(req);
+    if (!apiKey) {
+      res.status(503).json({ error: '未配置 Gemini API Key。', code: 'API_KEY_MISSING' });
+      return;
+    }
+    const avoidStyles = String(body?.avoidStyles || '').slice(0, 400);
+    const depth = Math.max(1, Math.round(Number(body?.depth || 4)));
+    const model = 'gemini-3.1-flash-lite';
+
+    try {
+      const ai = createBetaGenAiClient(apiKey);
+      const response = await ai.models.generateContent({
+        model,
+        contents: `Design a fresh contrasting music stage #${depth} distinct from recent styles: [${avoidStyles}]`,
+        config: {
+          systemInstruction:
+            'You are a rhythm game director designing Rogue-like music stages for Lyria 3.5 (~180s). Return ONLY JSON: {"title":"Chinese <=12 chars","prompt":"vivid English Lyria 3.5 prompt with instruments, groove, and dynamic arc","bpmHint":100..168,"styleTag":"Chinese <=8 chars","categoryLabel":"Chinese <=6 chars"}',
+          responseMimeType: 'application/json',
+          temperature: 0.95,
+        },
+      });
+      const parsed = extractJsonObjectText(response.text || '{}');
+      res.json({
+        title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim() : '幻境新章',
+        prompt:
+          typeof parsed.prompt === 'string' && parsed.prompt.trim()
+            ? parsed.prompt.trim()
+            : 'Energetic electro-orchestral fusion with bright piano runs and punchy drums, 140 BPM.',
+        bpmHint:
+          typeof parsed.bpmHint === 'number' && Number.isFinite(parsed.bpmHint)
+            ? Math.max(96, Math.min(170, Math.round(parsed.bpmHint)))
+            : 138,
+        styleTag: typeof parsed.styleTag === 'string' ? parsed.styleTag.trim() : '新风探索',
+        categoryLabel: typeof parsed.categoryLabel === 'string' ? parsed.categoryLabel.trim() : '电子疾速',
+        model,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '生成 Rogue 风格失败';
+      res.status(502).json({ error: msg, code: 'ROGUE_IDEA_ERROR' });
     }
   });
 
@@ -450,7 +767,7 @@ async function startServer() {
     }
   });
 
-  // 3. Dynamic External AI Frontend Skin Generator (Gemini OR OpenAI-Compatible API)
+  // 3. Dynamic External AI Frontend Skin Generator (supports segmented audio+feature hybrid analysis)
   app.post('/api/ai/generate-skin', async (req: Request, res: Response) => {
     const body = req.body as {
       prompt?: string;
@@ -458,13 +775,51 @@ async function startServer() {
       geminiModel?: string;
       openaiBaseUrl?: string;
       openaiModel?: string;
+      audioBase64?: string;
+      audioMimeType?: string;
+      musicMeta?: {
+        title?: string;
+        bpm?: number;
+        category?: string;
+        prompt?: string;
+        lyrics?: string;
+      };
+      energySections?: Array<{
+        intensity?: string;
+        startRatio?: number;
+        endRatio?: number;
+        meanEnergy?: number;
+      }>;
     };
 
-    const userPrompt = typeof body?.prompt === 'string' ? body.prompt.trim().slice(0, 500) : '';
-    if (!userPrompt) {
+    const userPrompt = typeof body?.prompt === 'string' ? body.prompt.trim().slice(0, 700) : '';
+    const hasMusicContext = Boolean(body?.musicMeta || (typeof body?.audioBase64 === 'string' && body.audioBase64));
+    if (!userPrompt && !hasMusicContext) {
       res.status(400).json({ error: '请输入您想要的界面与方块风格描述。', code: 'INVALID_PROMPT' });
       return;
     }
+
+    const contextLines: string[] = [];
+    if (body?.musicMeta) {
+      contextLines.push(
+        `Track: ${body.musicMeta.title || 'Untitled'}, BPM: ${body.musicMeta.bpm || 120}, Category: ${body.musicMeta.category || 'music'}`,
+      );
+      if (body.musicMeta.prompt) contextLines.push(`Music Prompt: ${String(body.musicMeta.prompt).slice(0, 300)}`);
+      if (body.musicMeta.lyrics) contextLines.push(`Lyrics Snippet: ${String(body.musicMeta.lyrics).slice(0, 200)}`);
+    }
+    if (Array.isArray(body?.energySections) && body.energySections.length > 0) {
+      contextLines.push('Detected musical energy sections (align dynamicEffects.sections to these):');
+      for (const sec of body.energySections.slice(0, 8)) {
+        contextLines.push(
+          `- ${sec.intensity || 'groove'} [${Number(sec.startRatio ?? 0).toFixed(2)}..${Number(sec.endRatio ?? 1).toFixed(2)}] energy=${Number(sec.meanEnergy ?? 0.5).toFixed(2)}`,
+        );
+      }
+    }
+
+    const designRequestText =
+      `Design a bold, structurally distinct GameSkinPack JSON with segmented dynamicEffects for: "${userPrompt || 'the analyzed music track'}". ` +
+      `Transform tile geometry, textures, particle shapes, judgment line style, typography, border radius, shadows, scanlines, procedural backdrop, AND dynamic opacity breathing & background motion across calm/groove/chorus/drop sections.` +
+      (contextLines.length > 0 ? `\n\nMusic Analysis Context:\n${contextLines.join('\n')}` : '');
 
     const provider: 'gemini' | 'openai' = body?.provider === 'openai' ? 'openai' : 'gemini';
 
@@ -513,10 +868,7 @@ async function startServer() {
             response_format: { type: 'json_object' },
             messages: [
               { role: 'system', content: SKIN_JSON_SYSTEM_PROMPT },
-              {
-                role: 'user',
-                content: `Design a bold, structurally distinct GameSkinPack JSON for this player theme request: "${userPrompt}". Change tile geometry, textures, particle shapes, judgment line style, typography, borders, shadows, and procedural backdrop — not just colors.`,
-              },
+              { role: 'user', content: designRequestText },
             ],
           }),
         });
@@ -585,11 +937,23 @@ async function startServer() {
         ? body.geminiModel
         : 'gemini-4-hydrogen';
 
+    const userParts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [
+      { text: designRequestText },
+    ];
+    if (typeof body?.audioBase64 === 'string' && body.audioBase64.trim() && body.audioBase64.length <= 6_000_000) {
+      userParts.push({
+        inlineData: {
+          mimeType: body.audioMimeType?.trim() || 'audio/wav',
+          data: body.audioBase64.trim(),
+        },
+      });
+    }
+
     try {
       const ai = createBetaGenAiClient(apiKey);
       const response = await ai.models.generateContent({
         model: geminiModel,
-        contents: `Design a bold, structurally distinct GameSkinPack JSON for this player theme request: "${userPrompt}". Transform tile geometry, textures, particle shapes, judgment line style, typography, border radius, shadows, scanlines, and procedural backdrop — not just colors.`,
+        contents: [{ role: 'user', parts: userParts }],
         config: {
           systemInstruction: SKIN_JSON_SYSTEM_PROMPT,
           responseMimeType: 'application/json',
@@ -626,7 +990,7 @@ async function startServer() {
     }
   });
 
-  // 4. In-App GitHub Releases Update Checker (https://github.com/gansxx/RhythmTile/releases)
+  // 4. In-App GitHub Releases Update Checker
   app.get('/api/updates/check', async (_req: Request, res: Response) => {
     const baseApi = `https://api.github.com/repos/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}`;
     const headers: Record<string, string> = {
@@ -635,9 +999,8 @@ async function startServer() {
     };
 
     try {
-      let resp = await fetch(`${baseApi}/releases/latest`, { headers });
+      const resp = await fetch(`${baseApi}/releases/latest`, { headers });
       if (resp.status === 404) {
-        // Repo may only have prereleases or no releases yet
         const listResp = await fetch(`${baseApi}/releases?per_page=1`, { headers });
         if (listResp.ok) {
           const list = (await listResp.json()) as Array<Record<string, unknown>>;
@@ -688,7 +1051,157 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = http.createServer(app);
+
+  // 5. Lyria RealTime WebSocket Proxy (/ws/lyria-realtime)
+  const wss = new WebSocketServer({ noServer: true });
+  server.on('upgrade', (request, socket, head) => {
+    const pathname = (request.url || '').split('?')[0];
+    if (pathname === '/ws/lyria-realtime') {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request);
+      });
+    } else {
+      // Let Vite HMR or other upgrade listeners handle non-Lyria paths
+      if (IS_PROD) {
+        socket.destroy();
+      }
+    }
+  });
+
+  wss.on('connection', (clientWs) => {
+    let liveSession: Awaited<ReturnType<GoogleGenAI['live']['music']['connect']>> | null = null;
+    let closed = false;
+
+    const sendSafe = (payload: Record<string, unknown>) => {
+      if (closed || clientWs.readyState !== 1) return;
+      clientWs.send(JSON.stringify(payload));
+    };
+
+    clientWs.on('message', async (raw) => {
+      let msg: {
+        type?: string;
+        apiKey?: string;
+        weightedPrompts?: Array<{ text: string; weight: number }>;
+        config?: Record<string, unknown>;
+        resetContext?: boolean;
+      };
+      try {
+        msg = JSON.parse(raw.toString()) as typeof msg;
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'start') {
+        const keyFromMsg = typeof msg.apiKey === 'string' && !isPlaceholderKey(msg.apiKey)
+          ? msg.apiKey.trim()
+          : null;
+        const apiKey = keyFromMsg || getServerGeminiApiKey().key;
+        if (!apiKey) {
+          sendSafe({
+            type: 'error',
+            code: 'API_KEY_MISSING',
+            error: '未检测到可用的 Gemini API Key，无法启动 Lyria RealTime 街机模式。',
+          });
+          return;
+        }
+
+        try {
+          const ai = createBetaGenAiClient(apiKey);
+          liveSession = await ai.live.music.connect({
+            model: 'models/lyria-realtime-exp',
+            callbacks: {
+              onmessage: (serverMsg) => {
+                const chunks = serverMsg.serverContent?.audioChunks;
+                if (Array.isArray(chunks)) {
+                  for (const ch of chunks) {
+                    if (ch?.data) {
+                      sendSafe({
+                        type: 'audio',
+                        data: ch.data,
+                        mimeType: ch.mimeType || 'audio/l16;rate=48000;channels=2',
+                      });
+                    }
+                  }
+                }
+              },
+              onerror: (err) => {
+                sendSafe({
+                  type: 'error',
+                  code: 'REALTIME_STREAM_ERROR',
+                  error: err instanceof Error ? err.message : 'Lyria RealTime 流异常中断',
+                });
+              },
+              onclose: () => {
+                sendSafe({ type: 'closed' });
+              },
+            },
+          });
+
+          const prompts =
+            Array.isArray(msg.weightedPrompts) && msg.weightedPrompts.length > 0
+              ? msg.weightedPrompts
+              : [{ text: 'Energetic electronic rhythm game synthwave', weight: 1.0 }];
+
+          await liveSession.setWeightedPrompts({ weightedPrompts: prompts });
+          if (msg.config) {
+            await liveSession.setMusicGenerationConfig({
+              musicGenerationConfig: msg.config,
+            });
+          }
+          liveSession.play();
+          sendSafe({ type: 'ready' });
+        } catch (err: unknown) {
+          sendSafe({
+            type: 'error',
+            code: 'REALTIME_CONNECT_FAILED',
+            error: `连接 Lyria RealTime 失败：${err instanceof Error ? err.message : '未知错误'}`,
+          });
+        }
+        return;
+      }
+
+      if (!liveSession) return;
+
+      try {
+        if (msg.type === 'prompts' && Array.isArray(msg.weightedPrompts) && msg.weightedPrompts.length > 0) {
+          await liveSession.setWeightedPrompts({ weightedPrompts: msg.weightedPrompts });
+        } else if (msg.type === 'config' && msg.config) {
+          await liveSession.setMusicGenerationConfig({ musicGenerationConfig: msg.config });
+          if (msg.resetContext) {
+            liveSession.resetContext();
+          }
+        } else if (msg.type === 'play') {
+          liveSession.play();
+        } else if (msg.type === 'pause') {
+          liveSession.pause();
+        } else if (msg.type === 'stop') {
+          liveSession.stop();
+        } else if (msg.type === 'resetContext') {
+          liveSession.resetContext();
+        }
+      } catch (err: unknown) {
+        sendSafe({
+          type: 'error',
+          code: 'REALTIME_COMMAND_ERROR',
+          error: err instanceof Error ? err.message : '发送实时调优指令失败',
+        });
+      }
+    });
+
+    clientWs.on('close', () => {
+      closed = true;
+      try {
+        liveSession?.stop();
+        liveSession?.close();
+      } catch {
+        // Ignore cleanup errors
+      }
+      liveSession = null;
+    });
+  });
+
+  server.listen(PORT, '0.0.0.0', () => {
     console.log(`Rhythm Tiles server running on http://0.0.0.0:${PORT}`);
   });
 }

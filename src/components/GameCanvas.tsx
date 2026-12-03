@@ -7,6 +7,7 @@ import {
   drawSkinJudgmentLine,
   drawSkinParticle,
   drawSkinRhythmTile,
+  resolveDynamicSkinFrame,
 } from '../game/skinCanvasRenderer';
 import type { GameSkinPack } from '../game/skinEngine';
 import type {
@@ -85,6 +86,7 @@ interface GameCanvasProps {
   runSessionId: number;
   onDiscreteHudSync: (snapshot: RunStatsSnapshot, activeModuleName: string) => void;
   onRunEnded: (snapshot: RunStatsSnapshot) => void;
+  onRequestNextPlaylistTrack?: (lapNumber: number) => void;
   onTogglePause: () => void;
   onToggleMute: () => void;
   onQuickRestart: () => void;
@@ -116,6 +118,7 @@ export function GameCanvas({
   runSessionId,
   onDiscreteHudSync,
   onRunEnded,
+  onRequestNextPlaylistTrack,
   onTogglePause,
   onToggleMute,
   onQuickRestart,
@@ -129,6 +132,7 @@ export function GameCanvas({
   const callbacksRef = useRef({
     onDiscreteHudSync,
     onRunEnded,
+    onRequestNextPlaylistTrack,
     onTogglePause,
     onToggleMute,
     onQuickRestart,
@@ -140,6 +144,7 @@ export function GameCanvas({
   callbacksRef.current = {
     onDiscreteHudSync,
     onRunEnded,
+    onRequestNextPlaylistTrack,
     onTogglePause,
     onToggleMute,
     onQuickRestart,
@@ -363,8 +368,20 @@ export function GameCanvas({
       if (bridge.moduleTextEl) {
         bridge.moduleTextEl.textContent = moduleName;
       }
-      if (bridge.kickerTextEl && snap.mode === 'endless') {
-        bridge.kickerTextEl.textContent = `无尽第 ${snap.endlessLap} 轮 · ${snap.speedMultiplier.toFixed(2)}×`;
+      if (bridge.kickerTextEl) {
+        if (snap.mode === 'endless') {
+          bridge.kickerTextEl.textContent = snap.playlistTrackTitle
+            ? `无尽第 ${snap.endlessLap} 轮 · ${snap.speedMultiplier.toFixed(2)}×`
+            : `无尽第 ${snap.endlessLap} 轮 · ${snap.speedMultiplier.toFixed(2)}×`;
+        } else if (snap.mode === 'arcade') {
+          const timerStr =
+            typeof snap.arcadeTimeRemainingSec === 'number'
+              ? ` · 剩 ${Math.ceil(snap.arcadeTimeRemainingSec)}s`
+              : '';
+          bridge.kickerTextEl.textContent = `街机 ${snap.arcadeBpm ?? 124} BPM · ${snap.speedMultiplier.toFixed(2)}×${timerStr}`;
+        } else if (snap.mode === 'rogue') {
+          bridge.kickerTextEl.textContent = `Rogue 第 ${snap.rogueDepth ?? 1} 关 · ${stageRef.current.bpm} BPM`;
+        }
       }
     };
 
@@ -641,7 +658,8 @@ export function GameCanvas({
       const curStage = stageRef.current;
       const engine = engineRef.current;
       const tr = sim.trackRect;
-      const isProcedural = curSkin.ui.backdropMode !== 'image';
+      const hasDynamicFx = Boolean(curSkin.dynamicEffects?.enabled);
+      const isProcedural = curSkin.ui.backdropMode !== 'image' || hasDynamicFx;
 
       if (curPhase !== 'playing' && !sim.needsStaticRedraw && !isProcedural) {
         rafId = window.requestAnimationFrame(renderFrame);
@@ -678,7 +696,7 @@ export function GameCanvas({
           if (sim.hitstopSec > 0) {
             sim.hitstopSec = Math.max(0, sim.hitstopSec - dt);
           } else {
-            if (engine.mode === 'endless') {
+            if (engine.mode === 'endless' || engine.mode === 'arcade') {
               sim.songTimeSec += dt;
             } else {
               const audioT = audioPlayer.getCurrentTimeSec();
@@ -690,6 +708,10 @@ export function GameCanvas({
             }
 
             const tickRes = engine.tick(sim.songTimeSec, dt);
+
+            if (tickRes.needPlaylistNextTrack) {
+              callbacksRef.current.onRequestNextPlaylistTrack?.(tickRes.needPlaylistNextTrack);
+            }
 
             if (tickRes.lapAdvancedTo) {
               audioPlayer.playMilestoneChime();
@@ -755,6 +777,21 @@ export function GameCanvas({
       const beatFrac = (clockSec % beatSec) / beatSec;
       sim.beatPulse = Math.pow(Math.max(0, 1 - beatFrac * 2.5), 2);
       const feverActive = Boolean(engine?.feverActive && curPhase === 'playing');
+      const activeModIdx = engine ? engine.findActiveModuleIndex(sim.songTimeSec) : 0;
+      const activeIntensity =
+        engine?.modules[activeModIdx]?.intensity ??
+        (['calm', 'groove', 'chorus', 'drop'][Math.floor((nowMs / 3500) % 4)] as
+          | 'calm'
+          | 'groove'
+          | 'chorus'
+          | 'drop');
+      const dynFrame = resolveDynamicSkinFrame(
+        curSkin,
+        clockSec,
+        curStage.durationSec || 90,
+        activeIntensity,
+        sim.beatPulse,
+      );
 
       const shakeMag = sim.trauma * sim.trauma * 10;
       const shakeX = shakeMag > 0.1 ? (Math.random() - 0.5) * 2 * shakeMag : 0;
@@ -763,9 +800,16 @@ export function GameCanvas({
       ctx.imageSmoothingEnabled = !curSkin.canvas.pixelateCanvas;
       ctx.clearRect(0, 0, viewW, viewH);
 
-      // 1. Procedural Backdrop (for non-image AI skins)
-      if (isProcedural) {
-        drawProceduralBackdrop(ctx, viewW, viewH, curSkin, nowMs / 1000, sim.beatPulse);
+      // 1. Procedural or Dynamic Segmented Backdrop
+      if (curSkin.ui.backdropMode !== 'image' || dynFrame.enabled) {
+        if (curSkin.ui.backdropMode === 'image' && dynFrame.enabled) {
+          ctx.save();
+          ctx.globalAlpha = 0.72;
+          drawProceduralBackdrop(ctx, viewW, viewH, curSkin, nowMs / 1000, sim.beatPulse, dynFrame);
+          ctx.restore();
+        } else {
+          drawProceduralBackdrop(ctx, viewW, viewH, curSkin, nowMs / 1000, sim.beatPulse, dynFrame);
+        }
       }
 
       ctx.save();
@@ -783,10 +827,14 @@ export function GameCanvas({
         nowMs / 1000,
         curPhase === 'playing',
         sim.beatPulse,
+        dynFrame.enabled ? dynFrame.ambientEffect : undefined,
       );
 
-      // 3. Center 4-Lane Piano Track
-      const trackAlpha = curPhase === 'title' ? 0.2 : 1.0;
+      // 3. Center 4-Lane Piano Track (supports dynamic opacity breathing)
+      const baseTrackAlpha = curPhase === 'title' ? 0.2 : 1.0;
+      const trackAlpha = dynFrame.enabled
+        ? baseTrackAlpha * dynFrame.trackOpacity
+        : baseTrackAlpha;
       ctx.save();
       ctx.globalAlpha = trackAlpha;
 
@@ -924,19 +972,38 @@ export function GameCanvas({
           const lx = tr.x + tile.lane * laneW + 4;
           const tw = laneW - 8;
 
-          drawSkinRhythmTile(
-            ctx,
-            lx,
-            topY,
-            tw,
-            tileHeight,
-            tile.kind,
-            tile.ratioKey,
-            ts.holding,
-            ts.holdProgress,
-            ts.missed,
-            curSkin,
-          );
+          if (dynFrame.enabled && dynFrame.tileOpacity < 0.995) {
+            ctx.save();
+            ctx.globalAlpha = trackAlpha * dynFrame.tileOpacity;
+            drawSkinRhythmTile(
+              ctx,
+              lx,
+              topY,
+              tw,
+              tileHeight,
+              tile.kind,
+              tile.ratioKey,
+              ts.holding,
+              ts.holdProgress,
+              ts.missed,
+              curSkin,
+            );
+            ctx.restore();
+          } else {
+            drawSkinRhythmTile(
+              ctx,
+              lx,
+              topY,
+              tw,
+              tileHeight,
+              tile.kind,
+              tile.ratioKey,
+              ts.holding,
+              ts.holdProgress,
+              ts.missed,
+              curSkin,
+            );
+          }
         }
       }
 

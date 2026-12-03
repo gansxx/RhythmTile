@@ -12,14 +12,20 @@ data class LyriaParsedResult(
     val lyrics: String
 )
 
+data class LyriaInputImage(
+    val mimeType: String,
+    val dataBase64: String
+)
+
 /**
  * Pure Kotlin helper for Lyria prompt construction, model validation, API key masking,
- * and SSE / JSON response stream decoding. Free of Android framework dependencies so
- * it can be unit-tested directly under `:app:testDebugUnitTest`.
+ * Interactions API JSON encoding/decoding, and SSE stream parsing. Free of Android
+ * framework dependencies so it can be unit-tested directly under `:app:testDebugUnitTest`.
  */
 object LyriaStreamParser {
 
     val ALLOWED_MODELS: Set<String> = setOf(
+        "lyria-3.5",
         "lyria-3-clip-preview",
         "lyria-3-pro-preview"
     )
@@ -34,13 +40,25 @@ object LyriaStreamParser {
     }
 
     fun clampDurationSec(rawDuration: Int): Int {
-        return rawDuration.coerceIn(15, 120)
+        return rawDuration.coerceIn(15, 240)
     }
 
-    fun resolveAllowedModel(requestedModel: String?, durationSec: Int): String {
+    fun resolveAllowedModel(
+        requestedModel: String?,
+        durationSec: Int,
+        hasImages: Boolean = false
+    ): String {
+        if (hasImages) return "lyria-3.5"
         val trimmed = requestedModel?.trim().orEmpty()
         if (trimmed in ALLOWED_MODELS) return trimmed
-        return if (durationSec > 30) "lyria-3-pro-preview" else "lyria-3-clip-preview"
+        return if (durationSec > 30) "lyria-3.5" else "lyria-3-clip-preview"
+    }
+
+    private fun formatTimeLabel(sec: Int): String {
+        val s = sec.coerceAtLeast(0)
+        val m = s / 60
+        val r = s % 60
+        return "$m:${r.toString().padStart(2, '0')}"
     }
 
     fun buildLyriaPrompt(
@@ -50,8 +68,6 @@ object LyriaStreamParser {
         styleHint: String? = null
     ): String {
         val clampedDuration = clampDurationSec(durationSec)
-        val durationLine =
-            "Target track length: approximately $clampedDuration seconds with a clear intro, rhythmic progression, and natural ending around $clampedDuration seconds. "
         val styleLine = styleHint?.trim()?.takeIf { it.isNotEmpty() }
             ?.let { "Style direction: $it. " }
             ?: ""
@@ -60,7 +76,28 @@ object LyriaStreamParser {
         } else {
             "Include clear rhythmic phrasing and melodic dynamics suitable for a rhythm game. "
         }
-        return "$durationLine$styleLine$bpmLine${prompt.trim()}"
+
+        if (clampedDuration <= 35) {
+            val durationLine = "Target track length: approximately $clampedDuration seconds. "
+            return "$durationLine$styleLine$bpmLine${prompt.trim()}"
+        }
+
+        val introEnd = (clampedDuration * 0.14).toInt()
+        val verse1End = (clampedDuration * 0.36).toInt()
+        val chorus1End = (clampedDuration * 0.58).toInt()
+        val bridgeEnd = (clampedDuration * 0.74).toInt()
+        val climaxEnd = (clampedDuration * 0.92).toInt()
+
+        val timeline =
+            "Full-length $clampedDuration-second composition timeline: " +
+                "[0:00 - ${formatTimeLabel(introEnd)}] Intro establishing motif; " +
+                "[${formatTimeLabel(introEnd)} - ${formatTimeLabel(verse1End)}] Verse groove building pulse; " +
+                "[${formatTimeLabel(verse1End)} - ${formatTimeLabel(chorus1End)}] Energetic Chorus; " +
+                "[${formatTimeLabel(chorus1End)} - ${formatTimeLabel(bridgeEnd)}] Contrast Bridge & breakdown; " +
+                "[${formatTimeLabel(bridgeEnd)} - ${formatTimeLabel(climaxEnd)}] Peak Climax Drop; " +
+                "[${formatTimeLabel(climaxEnd)} - ${formatTimeLabel(clampedDuration)}] Natural Outro ending cleanly around ${formatTimeLabel(clampedDuration)}. "
+
+        return "$timeline$styleLine$bpmLine${prompt.trim()}"
     }
 
     fun buildRequestBody(fullPrompt: String): String {
@@ -71,6 +108,123 @@ object LyriaStreamParser {
         return JSONObject()
             .put("contents", JSONArray().put(content))
             .toString()
+    }
+
+    fun buildInteractionsRequestBody(
+        model: String,
+        fullPrompt: String,
+        images: List<LyriaInputImage> = emptyList()
+    ): String {
+        val body = JSONObject().put("model", model)
+        if (images.isEmpty()) {
+            body.put("input", fullPrompt)
+        } else {
+            val arr = JSONArray()
+            arr.put(
+                JSONObject()
+                    .put("type", "text")
+                    .put("text", fullPrompt)
+            )
+            for (img in images.take(4)) {
+                arr.put(
+                    JSONObject()
+                        .put("type", "image")
+                        .put("mime_type", img.mimeType)
+                        .put("data", img.dataBase64)
+                )
+            }
+            body.put("input", arr)
+        }
+        return body.toString()
+    }
+
+    fun parseInteractionsResponse(
+        jsonPayload: String,
+        base64Decoder: (String) -> ByteArray
+    ): LyriaParsedResult {
+        val root = JSONObject(jsonPayload)
+        val audioOut = ByteArrayOutputStream()
+        val lyricsBuilder = StringBuilder()
+        var mimeType = "audio/mpeg"
+        var hasAudio = false
+
+        val topAudio = root.optJSONObject("output_audio") ?: root.optJSONObject("outputAudio")
+        if (topAudio != null) {
+            val b64 = topAudio.optString("data", "")
+            if (b64.isNotEmpty()) {
+                val decoded = base64Decoder(b64)
+                if (decoded.isNotEmpty()) {
+                    audioOut.write(decoded)
+                    val m = topAudio.optString("mime_type", "").ifBlank { topAudio.optString("mimeType", "") }
+                    if (m.isNotBlank()) mimeType = m
+                    hasAudio = true
+                }
+            }
+        }
+
+        val topText = root.optString("output_text", "").ifBlank { root.optString("outputText", "") }
+        if (topText.isNotBlank()) {
+            lyricsBuilder.append(topText.trim())
+        }
+
+        val steps = root.optJSONArray("steps") ?: root.optJSONArray("outputs")
+        if (steps != null) {
+            for (i in 0 until steps.length()) {
+                val step = steps.optJSONObject(i) ?: continue
+                val content = step.optJSONArray("content")
+                if (content != null) {
+                    for (j in 0 until content.length()) {
+                        val block = content.optJSONObject(j) ?: continue
+                        val bType = block.optString("type", "")
+                        if (bType == "audio" && !hasAudio) {
+                            val b64 = block.optString("data", "")
+                            if (b64.isNotEmpty()) {
+                                val decoded = base64Decoder(b64)
+                                if (decoded.isNotEmpty()) {
+                                    audioOut.write(decoded)
+                                    val m = block.optString("mime_type", "").ifBlank { block.optString("mimeType", "") }
+                                    if (m.isNotBlank()) mimeType = m
+                                    hasAudio = true
+                                }
+                            }
+                        } else if (bType == "text" && topText.isBlank()) {
+                            val txt = block.optString("text", "")
+                            if (txt.isNotBlank()) {
+                                if (lyricsBuilder.isNotEmpty()) lyricsBuilder.append('\n')
+                                lyricsBuilder.append(txt.trim())
+                            }
+                        }
+                    }
+                } else {
+                    // Direct output object shape (outputs array in Interactions REST)
+                    val bType = step.optString("type", "")
+                    if (bType == "audio" && !hasAudio) {
+                        val b64 = step.optString("data", "")
+                        if (b64.isNotEmpty()) {
+                            val decoded = base64Decoder(b64)
+                            if (decoded.isNotEmpty()) {
+                                audioOut.write(decoded)
+                                val m = step.optString("mime_type", "").ifBlank { step.optString("mimeType", "") }
+                                if (m.isNotBlank()) mimeType = m
+                                hasAudio = true
+                            }
+                        }
+                    } else if (bType == "text" && topText.isBlank()) {
+                        val txt = step.optString("text", "")
+                        if (txt.isNotBlank()) {
+                            if (lyricsBuilder.isNotEmpty()) lyricsBuilder.append('\n')
+                            lyricsBuilder.append(txt.trim())
+                        }
+                    }
+                }
+            }
+        }
+
+        return LyriaParsedResult(
+            audioBytes = audioOut.toByteArray(),
+            mimeType = mimeType,
+            lyrics = lyricsBuilder.toString().trim()
+        )
     }
 
     /**

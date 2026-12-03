@@ -26,7 +26,8 @@ import {
   REMIX_STYLES,
 } from '../game/musicTaxonomy';
 import { generateProportionalChart } from '../game/rhythmGenerator';
-import type { GameSkinPack } from '../game/skinEngine';
+import { SAMPLE_SKIN_PACKS, type GameSkinPack } from '../game/skinEngine';
+import { VISUAL_THEME_LIST } from '../game/themes';
 import type {
   MusicCategoryId,
   MusicFolder,
@@ -41,6 +42,7 @@ interface MusicLibraryViewProps {
   stages: StageConfig[];
   selectedStageId: string;
   skin: GameSkinPack;
+  customSkins: GameSkinPack[];
   folders: MusicFolder[];
   defaultRatioScale: RatioScalePreset;
   sessionGeminiKey: string;
@@ -61,6 +63,7 @@ interface MusicLibraryViewProps {
     confidence: number,
     method: 'gemini-decision-1' | 'acoustic-lite' | 'manual',
   ) => void;
+  onUpdateTrackDefaultSkin: (stageId: string, skinId: string | null) => void;
   onToggleTrackFolder: (stageId: string, folderId: string) => void;
   onCreateFolder: (name: string) => void;
   onDeleteFolder: (folderId: string) => void;
@@ -81,6 +84,7 @@ export function MusicLibraryView({
   stages,
   selectedStageId,
   skin,
+  customSkins,
   folders,
   defaultRatioScale,
   sessionGeminiKey,
@@ -90,6 +94,7 @@ export function MusicLibraryView({
   onRenameTrack,
   onToggleFavorite,
   onUpdateTrackCategory,
+  onUpdateTrackDefaultSkin,
   onToggleTrackFolder,
   onCreateFolder,
   onDeleteFolder,
@@ -927,6 +932,53 @@ export function MusicLibraryView({
                       )}
                       <span>导出</span>
                     </button>
+
+                    <select
+                      aria-label={`为 ${stage.title} 配置默认风格`}
+                      data-testid={`default-skin-select-${stage.id}`}
+                      value={stage.defaultSkinId ?? ''}
+                      onChange={(e) => {
+                        const val = e.target.value || null;
+                        onUpdateTrackDefaultSkin(stage.id, val);
+                        setStatusMessage(
+                          val
+                            ? `已为「${stage.title}」绑定默认风格，选曲及轮换播放时将自动切换。`
+                            : `已取消「${stage.title}」的专属默认风格，将跟随全局风格。`,
+                        );
+                      }}
+                      className="skin-btn h-8 px-2 text-[11px] font-semibold outline-none cursor-pointer max-w-[165px]"
+                      style={{
+                        backgroundColor: stage.defaultSkinId ? skin.ui.surfaceAltBg : 'transparent',
+                        borderColor: stage.defaultSkinId ? skin.ui.accentHex : skin.ui.borderColor,
+                        color: stage.defaultSkinId ? skin.ui.accentHex : skin.ui.textPrimary,
+                      }}
+                    >
+                      <option value="">默认风格：跟随全局</option>
+                      {customSkins.length > 0 && (
+                        <optgroup label="AI 定制皮肤">
+                          {customSkins.map((cs) => (
+                            <option key={cs.id} value={cs.id}>
+                              AI · {cs.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      <optgroup label="动态 / 结构预设皮肤">
+                        {SAMPLE_SKIN_PACKS.map((sp) => (
+                          <option key={sp.id} value={sp.id}>
+                            {sp.dynamicEffects?.enabled ? '✨ ' : ''}
+                            {sp.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                      <optgroup label="经典插画主题">
+                        {VISUAL_THEME_LIST.map((vt) => (
+                          <option key={`theme-${vt.id}`} value={`theme-${vt.id}`}>
+                            主题 · {vt.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    </select>
 
                     {canDelete && (
                       <button

@@ -3,13 +3,19 @@ import {
   Award,
   CheckCircle2,
   Flame,
+  GitBranch,
   Home,
+  Loader2,
   Play,
   RotateCcw,
+  Save,
+  Sparkles,
   Star,
   Trophy,
+  Zap,
 } from 'lucide-react';
 import { ACHIEVEMENT_CATALOG, computeMasteryRank } from '../game/engagement';
+import type { RogueBranchChoice, RogueRunState } from '../game/rogueMode';
 import type { GameSkinPack } from '../game/skinEngine';
 import type {
   AchievementId,
@@ -27,6 +33,14 @@ interface StatusModalProps {
   isNewBest?: boolean;
   newlyUnlockedAchievements?: AchievementId[];
   dailyCompletedNow?: boolean;
+  rogueState?: RogueRunState | null;
+  rogueGeneratingBranch?: boolean;
+  rogueBranchNote?: string | null;
+  rogueBranchError?: string | null;
+  arcadeSavedTrackTitle?: string | null;
+  onRogueChooseBranch?: (choice: RogueBranchChoice) => void;
+  onRogueContinueLocal?: () => void;
+  onFinishArcade?: () => void;
   onResume: () => void;
   onRestart: () => void;
   onNextStage: () => void;
@@ -50,6 +64,14 @@ export function StatusModal({
   isNewBest = false,
   newlyUnlockedAchievements = [],
   dailyCompletedNow = false,
+  rogueState = null,
+  rogueGeneratingBranch = false,
+  rogueBranchNote = null,
+  rogueBranchError = null,
+  arcadeSavedTrackTitle = null,
+  onRogueChooseBranch,
+  onRogueContinueLocal,
+  onFinishArcade,
   onResume,
   onRestart,
   onNextStage,
@@ -61,6 +83,8 @@ export function StatusModal({
   }
 
   const isEndless = snapshot.mode === 'endless';
+  const isRogue = snapshot.mode === 'rogue';
+  const isArcade = snapshot.mode === 'arcade';
   const rank = computeMasteryRank(
     snapshot.accuracy,
     snapshot.missCount,
@@ -71,25 +95,47 @@ export function StatusModal({
     phase === 'paused'
       ? isEndless
         ? '无尽挑战已暂停'
-        : '演奏已暂停'
+        : isArcade
+          ? '实时街机已暂停'
+          : isRogue
+            ? `Rogue 第 ${rogueState?.depth ?? 1} 关暂停`
+            : '演奏已暂停'
       : phase === 'victory'
-        ? '曲目演奏完成'
+        ? isRogue
+          ? `Rogue 第 ${rogueState?.depth ?? 1} 关通关!`
+          : isArcade
+            ? '限时街机挑战完成!'
+            : '曲目演奏完成'
         : isEndless
           ? '无尽挑战结束'
-          : '演奏中断';
+          : isRogue
+            ? 'Rogue 冒险结束'
+            : isArcade
+              ? '实时街机结束'
+              : '演奏中断';
 
   const subtext =
     phase === 'paused'
       ? isEndless
         ? `${stage.title} · 第 ${snapshot.endlessLap} 轮 (${snapshot.speedMultiplier.toFixed(2)}×)`
-        : `${stage.title} · ${stage.bpm} BPM`
+        : isArcade
+          ? `${snapshot.arcadeStyleLabel ?? '实时流'} · ${snapshot.arcadeBpm ?? 124} BPM`
+          : `${stage.title} · ${stage.bpm} BPM`
       : phase === 'victory'
-        ? `${stage.title} · 已完成全部节奏模块`
+        ? isRogue
+          ? rogueState?.status === 'branch-select'
+            ? `已恢复 1 点生命 · 请选择下一条音乐分支路线`
+            : `已恢复 1 点生命 · 准备进入第 ${(rogueState?.depth ?? 1)}/3 关`
+          : `${stage.title} · 已完成全部节奏模块`
         : isEndless
           ? `${stage.title} · 坚持 ${formatSurvival(snapshot.survivalSec)} · 峰值 ${snapshot.speedMultiplier.toFixed(2)}×`
-          : snapshot.whiteTileCount > 0
-            ? '踩中白块或漏击黑块耗尽了生命值'
-            : '漏击黑块耗尽了生命值';
+          : isRogue
+            ? `到达第 ${rogueState?.depth ?? 1} 关 · 累计总分 ${(rogueState?.totalScore ?? snapshot.score).toLocaleString('zh-CN')} · 已永久保存 ${rogueState?.generatedTracksCount ?? 0} 首 AI 曲目`
+            : isArcade
+              ? `坚持 ${formatSurvival(snapshot.survivalSec)} · 实时演奏 ${snapshot.resolvedTiles} 音符`
+              : snapshot.whiteTileCount > 0
+                ? '踩中白块或漏击黑块耗尽了生命值'
+                : '漏击黑块耗尽了生命值';
 
   const unlockedMeta = newlyUnlockedAchievements
     .map((id) => ACHIEVEMENT_CATALOG.find((a) => a.id === id))
@@ -106,7 +152,14 @@ export function StatusModal({
       <div className="skin-panel w-full max-w-md p-6 space-y-5 max-h-[92vh] overflow-y-auto">
         <div className="text-center">
           <div className="text-xs font-medium" style={{ color: skin.ui.accentHex }}>
-            {isEndless ? '无尽模式' : stage.difficultyLabel} · {skin.name}
+            {isEndless
+              ? '无尽模式'
+              : isRogue
+                ? `Rogue 肉鸽 · 第 ${rogueState?.depth ?? 1} 关`
+                : isArcade
+                  ? 'Lyria RealTime 街机'
+                  : stage.difficultyLabel}{' '}
+            · {skin.name}
           </div>
           <h2
             id="status-modal-title"
@@ -259,18 +312,125 @@ export function StatusModal({
           </div>
         )}
 
+        {/* Arcade RealTime Recorded WAV Banner */}
+        {phase !== 'paused' && isArcade && arcadeSavedTrackTitle && (
+          <div
+            className="skin-card p-3 flex items-center gap-2 text-xs font-semibold"
+            style={{ backgroundColor: skin.ui.surfaceAltBg, borderColor: skin.ui.accentHex, color: skin.ui.textPrimary }}
+          >
+            <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: '#22c55e' }} />
+            <span>已自动保存街机流式录音「{arcadeSavedTrackTitle}」至本地曲库！</span>
+          </div>
+        )}
+
+        {/* Rogue Dual-Branch Selection (Depth >= 3 Victory) */}
+        {phase === 'victory' && isRogue && rogueState?.status === 'branch-select' && onRogueChooseBranch && (
+          <div className="space-y-2.5" data-testid="rogue-branch-selector">
+            <div className="text-xs font-bold flex items-center gap-1.5" style={{ color: skin.ui.accentHex }}>
+              <GitBranch className="w-4 h-4" />
+              <span>选择下一关演化分支（Lyria 3.5 · 约 3 分钟新曲 · 自动入库）</span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                data-testid="rogue-branch-continue-btn"
+                disabled={rogueGeneratingBranch}
+                onClick={() => onRogueChooseBranch('continue-harder')}
+                className="skin-card p-3 text-left space-y-1.5 cursor-pointer transition-transform active:scale-[0.98] disabled:opacity-60"
+                style={{
+                  backgroundColor: skin.ui.surfaceAltBg,
+                  borderColor: skin.ui.borderColor,
+                }}
+              >
+                <div className="flex items-center gap-1.5 text-xs font-extrabold" style={{ color: skin.ui.textPrimary }}>
+                  <Zap className="w-4 h-4" style={{ color: skin.ui.accentHex }} />
+                  <span>分支 A · 延续风格加难</span>
+                </div>
+                <p className="text-[11px] leading-snug" style={{ color: skin.ui.textMuted }}>
+                  沿用当前音乐风格，由 Lyria 3.5 创作更高速狂澜续章并提升谱面密度。
+                </p>
+              </button>
+
+              <button
+                type="button"
+                data-testid="rogue-branch-newstyle-btn"
+                disabled={rogueGeneratingBranch}
+                onClick={() => onRogueChooseBranch('new-style')}
+                className="skin-card p-3 text-left space-y-1.5 cursor-pointer transition-transform active:scale-[0.98] disabled:opacity-60"
+                style={{
+                  backgroundColor: skin.ui.surfaceAltBg,
+                  borderColor: skin.ui.accentHex,
+                }}
+              >
+                <div className="flex items-center gap-1.5 text-xs font-extrabold" style={{ color: skin.ui.accentHex }}>
+                  <Sparkles className="w-4 h-4" />
+                  <span>分支 B · AI 探索新风格</span>
+                </div>
+                <p className="text-[11px] leading-snug" style={{ color: skin.ui.textMuted }}>
+                  切换全新音乐流派，由 Lyria 3.5 作曲并同步生成全新动态视觉皮肤。
+                </p>
+              </button>
+            </div>
+
+            {rogueGeneratingBranch && (
+              <div
+                className="skin-card p-2.5 flex items-center gap-2 text-xs font-semibold"
+                style={{ backgroundColor: skin.ui.surfaceAltBg, color: skin.ui.accentHex }}
+              >
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                <span>{rogueBranchNote || '正在生成下一关音乐...'}</span>
+              </div>
+            )}
+
+            {rogueBranchError && (
+              <div className="text-xs font-medium" style={{ color: '#f87171' }}>
+                {rogueBranchError}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Focused Action CTAs */}
         <div className="space-y-2.5">
           {phase === 'paused' ? (
+            <>
+              <button
+                type="button"
+                onClick={onResume}
+                className="skin-accent-btn w-full min-h-[48px] font-display text-base font-extrabold flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Play className="w-5 h-5 fill-current" />
+                <span>继续演奏</span>
+              </button>
+              {isArcade && onFinishArcade && (
+                <button
+                  type="button"
+                  onClick={onFinishArcade}
+                  className="skin-btn w-full min-h-[44px] text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                  style={{
+                    backgroundColor: skin.ui.surfaceAltBg,
+                    borderColor: skin.ui.accentHex,
+                    color: skin.ui.accentHex,
+                  }}
+                >
+                  <Save className="w-4 h-4" />
+                  <span>结束演奏并保存实录至曲库</span>
+                </button>
+              )}
+            </>
+          ) : phase === 'victory' && isRogue && rogueState?.status === 'branch-select' ? null : phase === 'victory' && isRogue && onRogueContinueLocal ? (
             <button
               type="button"
-              onClick={onResume}
+              data-start="true"
+              data-testid="rogue-next-local-btn"
+              onClick={onRogueContinueLocal}
               className="skin-accent-btn w-full min-h-[48px] font-display text-base font-extrabold flex items-center justify-center gap-2 cursor-pointer"
             >
-              <Play className="w-5 h-5 fill-current" />
-              <span>继续演奏</span>
+              <span>进入第 {rogueState?.depth ?? 2}/3 关</span>
+              <ArrowRight className="w-5 h-5" />
             </button>
-          ) : phase === 'victory' && !isEndless && hasNextStage ? (
+          ) : phase === 'victory' && !isEndless && !isArcade && hasNextStage ? (
             <button
               type="button"
               data-start="true"
@@ -288,7 +448,7 @@ export function StatusModal({
               className="skin-accent-btn w-full min-h-[48px] font-display text-base font-extrabold flex items-center justify-center gap-2 cursor-pointer"
             >
               <RotateCcw className="w-5 h-5" />
-              <span>{isEndless ? '再次挑战无尽' : '再试一次'}</span>
+              <span>{isEndless ? '再次挑战无尽' : isRogue ? '重新开始 Rogue' : isArcade ? '再来一局街机' : '再试一次'}</span>
             </button>
           )}
 

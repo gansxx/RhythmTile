@@ -37,6 +37,47 @@ export type SkinAmbientEffect =
   | 'equalizer-blocks'
   | 'none';
 export type SkinLaneHighlightStyle = 'gradient-beam' | 'pixel-flash' | 'checker-pulse';
+export type SkinBackgroundMotionMode =
+  | 'none'
+  | 'aurora-shift'
+  | 'hue-cycle'
+  | 'pulse-gradient'
+  | 'warp-grid';
+export type SkinSectionIntensity = 'calm' | 'groove' | 'chorus' | 'drop';
+
+export interface SkinDynamicSectionEffect {
+  intensity: SkinSectionIntensity;
+  startRatio?: number;
+  endRatio?: number;
+  trackOpacity: number; // 0.35..1.0
+  tileOpacity: number; // 0.55..1.0
+  bgColorA: string;
+  bgColorB: string;
+  accentOverride?: string;
+  backdropModeOverride?: SkinBackdropMode;
+  ambientOverride?: SkinAmbientEffect;
+  pulseIntensity: number; // 0..1.5
+  scanlineBoost?: number; // 0..0.2
+}
+
+export interface SkinDynamicEffects {
+  enabled: boolean;
+  opacityPulse: {
+    trackMin: number;
+    trackMax: number;
+    tileMin: number;
+    tileMax: number;
+    speedHz: number;
+    beatReactive: boolean;
+  };
+  backgroundMotion: {
+    mode: SkinBackgroundMotionMode;
+    palette: [string, string, string];
+    speed: number;
+    beatFlashStrength: number;
+  };
+  sections: SkinDynamicSectionEffect[];
+}
 
 export interface GameSkinPack {
   id: string;
@@ -96,6 +137,7 @@ export interface GameSkinPack {
     pixelateCanvas: boolean;
     laneHighlightStyle: SkinLaneHighlightStyle;
   };
+  dynamicEffects?: SkinDynamicEffects;
 }
 
 const VALID_COLOR_RE =
@@ -159,6 +201,19 @@ const VALID_LANE_HIGHLIGHTS = new Set<SkinLaneHighlightStyle>([
   'gradient-beam',
   'pixel-flash',
   'checker-pulse',
+]);
+const VALID_BG_MOTION_MODES = new Set<SkinBackgroundMotionMode>([
+  'none',
+  'aurora-shift',
+  'hue-cycle',
+  'pulse-gradient',
+  'warp-grid',
+]);
+const VALID_SECTION_INTENSITIES = new Set<SkinSectionIntensity>([
+  'calm',
+  'groove',
+  'chorus',
+  'drop',
 ]);
 
 function safeColor(val: unknown, fallback: string): string {
@@ -367,7 +422,259 @@ export const CYBER_TERMINAL_SKIN: GameSkinPack = {
   },
 };
 
+export const PRISM_PULSE_DYNAMIC_SKIN: GameSkinPack = {
+  id: 'skin-prism-pulse-dynamic',
+  name: '霓虹流光 · 动态极光',
+  description:
+    '分段动态特效预设：背景极光随 Calm/Groove/Chorus/Drop 段落流转，轨道与方块随节拍呼吸透明脉动。',
+  styleTag: '动态特效 · 极光呼吸',
+  author: 'sample',
+  createdAt: 1796200003000,
+  isLight: false,
+  ui: {
+    fontStyle: 'modern',
+    borderRadiusPx: 14,
+    borderWidthPx: 2,
+    shadowStyle: 'neon-glow',
+    surfacePattern: 'scanlines',
+    hudStyle: 'glass',
+    backdropMode: 'procedural-grid',
+    canvasBaseColor: '#090d1f',
+    scrimTop: 'rgba(8, 12, 30, 0.35)',
+    scrimBottom: 'rgba(8, 10, 24, 0.72)',
+    surfaceBg: 'rgba(13, 20, 46, 0.88)',
+    surfaceAltBg: 'rgba(22, 32, 68, 0.9)',
+    borderColor: '#38bdf8',
+    accentHex: '#38bdf8',
+    accentTextHex: '#041226',
+    textPrimary: '#f0f9ff',
+    textMuted: '#bae6fd',
+    dangerHex: '#fb7185',
+  },
+  canvas: {
+    trackBg: 'rgba(11, 18, 40, 0.86)',
+    trackLaneAltBg: 'rgba(19, 29, 62, 0.86)',
+    trackBorder: '#38bdf8',
+    laneDivider: 'rgba(125, 211, 252, 0.25)',
+    hitPadBg: 'rgba(10, 16, 36, 0.92)',
+    hitPadActiveBg: 'rgba(56, 189, 248, 0.36)',
+    whiteTileErrorFill: 'rgba(251, 113, 133, 0.84)',
+    tileShape: 'chamfered',
+    tileTexture: 'gloss',
+    tileBorderWidth: 2,
+    tileFillTop: '#38bdf8',
+    tileFillBottom: '#6366f1',
+    tileBorderColor: '#e0f2fe',
+    tileHighlight: '#ffffff',
+    tileHoldColor: '#2dd4bf',
+    tileChordColor: '#f472b6',
+    judgmentLineStyle: 'laser-rail',
+    judgmentLineColor: '#38bdf8',
+    judgmentGlowColor: 'rgba(56, 189, 248, 0.45)',
+    particleShape: 'diamond',
+    particleColors: ['#38bdf8', '#f472b6', '#a78bfa'],
+    hitRingStyle: 'diamond',
+    spectrumColor: 'rgba(56, 189, 248, 0.65)',
+    ambientEffect: 'motes',
+    scanlineOpacity: 0.06,
+    pixelateCanvas: false,
+    laneHighlightStyle: 'gradient-beam',
+  },
+  dynamicEffects: {
+    enabled: true,
+    opacityPulse: {
+      trackMin: 0.72,
+      trackMax: 0.96,
+      tileMin: 0.84,
+      tileMax: 1.0,
+      speedHz: 0.85,
+      beatReactive: true,
+    },
+    backgroundMotion: {
+      mode: 'aurora-shift',
+      palette: ['#0f172a', '#4f46e5', '#ec4899'],
+      speed: 0.65,
+      beatFlashStrength: 0.32,
+    },
+    sections: [
+      {
+        intensity: 'calm',
+        trackOpacity: 0.74,
+        tileOpacity: 0.88,
+        bgColorA: '#090d1f',
+        bgColorB: '#1e1b4b',
+        accentOverride: '#38bdf8',
+        backdropModeOverride: 'procedural-waves',
+        ambientOverride: 'motes',
+        pulseIntensity: 0.35,
+        scanlineBoost: 0.02,
+      },
+      {
+        intensity: 'groove',
+        trackOpacity: 0.84,
+        tileOpacity: 0.94,
+        bgColorA: '#0c1430',
+        bgColorB: '#312e81',
+        accentOverride: '#22d3ee',
+        backdropModeOverride: 'procedural-waves',
+        ambientOverride: 'motes',
+        pulseIntensity: 0.65,
+        scanlineBoost: 0.05,
+      },
+      {
+        intensity: 'chorus',
+        trackOpacity: 0.92,
+        tileOpacity: 0.98,
+        bgColorA: '#17103b',
+        bgColorB: '#701a75',
+        accentOverride: '#f472b6',
+        backdropModeOverride: 'procedural-grid',
+        ambientOverride: 'equalizer-blocks',
+        pulseIntensity: 1.0,
+        scanlineBoost: 0.09,
+      },
+      {
+        intensity: 'drop',
+        trackOpacity: 0.98,
+        tileOpacity: 1.0,
+        bgColorA: '#1f0a2c',
+        bgColorB: '#be185d',
+        accentOverride: '#facc15',
+        backdropModeOverride: 'procedural-grid',
+        ambientOverride: 'equalizer-blocks',
+        pulseIntensity: 1.35,
+        scanlineBoost: 0.14,
+      },
+    ],
+  },
+};
+
+export const INK_CLOUD_DYNAMIC_SKIN: GameSkinPack = {
+  id: 'skin-ink-cloud-dynamic',
+  name: '水墨流云 · 意境动态',
+  description:
+    '浅色国风动态模板：宣纸水墨随乐章强弱晕染渐变，舒缓段轻透素雅、高潮段朱砂鎏金脉动。',
+  styleTag: '动态特效 · 水墨丹青',
+  author: 'sample',
+  createdAt: 1796200004000,
+  isLight: true,
+  ui: {
+    fontStyle: 'editorial',
+    borderRadiusPx: 10,
+    borderWidthPx: 2,
+    shadowStyle: 'soft',
+    surfacePattern: 'paper-grain',
+    hudStyle: 'minimal-line',
+    backdropMode: 'procedural-waves',
+    canvasBaseColor: '#f4efe6',
+    scrimTop: 'rgba(244, 239, 230, 0.25)',
+    scrimBottom: 'rgba(229, 220, 204, 0.45)',
+    surfaceBg: 'rgba(255, 252, 245, 0.92)',
+    surfaceAltBg: 'rgba(242, 235, 222, 0.94)',
+    borderColor: '#0f766e',
+    accentHex: '#b91c1c',
+    accentTextHex: '#fff7ed',
+    textPrimary: '#1c1917',
+    textMuted: '#57534e',
+    dangerHex: '#dc2626',
+  },
+  canvas: {
+    trackBg: 'rgba(255, 251, 243, 0.88)',
+    trackLaneAltBg: 'rgba(245, 239, 226, 0.88)',
+    trackBorder: '#0f766e',
+    laneDivider: 'rgba(28, 25, 23, 0.16)',
+    hitPadBg: 'rgba(235, 226, 209, 0.94)',
+    hitPadActiveBg: 'rgba(185, 28, 28, 0.22)',
+    whiteTileErrorFill: 'rgba(220, 38, 38, 0.8)',
+    tileShape: 'diamond-cap',
+    tileTexture: 'stripes',
+    tileBorderWidth: 2,
+    tileFillTop: '#1c1917',
+    tileFillBottom: '#292524',
+    tileBorderColor: '#0f766e',
+    tileHighlight: 'rgba(245, 158, 11, 0.72)',
+    tileHoldColor: '#0f766e',
+    tileChordColor: '#b91c1c',
+    judgmentLineStyle: 'piano-keys',
+    judgmentLineColor: '#b91c1c',
+    judgmentGlowColor: 'rgba(185, 28, 28, 0.28)',
+    particleShape: 'note-bar',
+    particleColors: ['#b91c1c', '#0f766e', '#d97706'],
+    hitRingStyle: 'circle',
+    spectrumColor: 'rgba(15, 118, 110, 0.45)',
+    ambientEffect: 'motes',
+    scanlineOpacity: 0,
+    pixelateCanvas: false,
+    laneHighlightStyle: 'gradient-beam',
+  },
+  dynamicEffects: {
+    enabled: true,
+    opacityPulse: {
+      trackMin: 0.78,
+      trackMax: 0.96,
+      tileMin: 0.88,
+      tileMax: 1.0,
+      speedHz: 0.55,
+      beatReactive: true,
+    },
+    backgroundMotion: {
+      mode: 'pulse-gradient',
+      palette: ['#f4efe6', '#ccfbf1', '#fecaca'],
+      speed: 0.45,
+      beatFlashStrength: 0.2,
+    },
+    sections: [
+      {
+        intensity: 'calm',
+        trackOpacity: 0.78,
+        tileOpacity: 0.9,
+        bgColorA: '#f4efe6',
+        bgColorB: '#e7e5e4',
+        accentOverride: '#0f766e',
+        backdropModeOverride: 'procedural-waves',
+        ambientOverride: 'motes',
+        pulseIntensity: 0.3,
+      },
+      {
+        intensity: 'groove',
+        trackOpacity: 0.86,
+        tileOpacity: 0.95,
+        bgColorA: '#f0fdf4',
+        bgColorB: '#ccfbf1',
+        accentOverride: '#0d9488',
+        backdropModeOverride: 'procedural-waves',
+        ambientOverride: 'rain-streaks',
+        pulseIntensity: 0.6,
+      },
+      {
+        intensity: 'chorus',
+        trackOpacity: 0.93,
+        tileOpacity: 1.0,
+        bgColorA: '#fef3c7',
+        bgColorB: '#fed7aa',
+        accentOverride: '#c2410c',
+        backdropModeOverride: 'procedural-waves',
+        ambientOverride: 'motes',
+        pulseIntensity: 0.95,
+      },
+      {
+        intensity: 'drop',
+        trackOpacity: 0.98,
+        tileOpacity: 1.0,
+        bgColorA: '#ffe4e6',
+        bgColorB: '#fecdd3',
+        accentOverride: '#b91c1c',
+        backdropModeOverride: 'procedural-grid',
+        ambientOverride: 'equalizer-blocks',
+        pulseIntensity: 1.25,
+      },
+    ],
+  },
+};
+
 export const BUILTIN_SAMPLE_SKINS: GameSkinPack[] = [
+  PRISM_PULSE_DYNAMIC_SKIN,
+  INK_CLOUD_DYNAMIC_SKIN,
   PIXEL_ARCADE_SKIN,
   ORIGAMI_STUDIO_SKIN,
   CYBER_TERMINAL_SKIN,
@@ -500,6 +807,100 @@ export function sanitizeGameSkinPack(
 
   const accentHex = safeColor(rawUi.accentHex, isLight ? '#0284c7' : '#facc15');
   const fontStyle = safeEnum(rawUi.fontStyle, VALID_FONT_STYLES, 'modern');
+  const canvasBaseColor = safeColor(
+    rawUi.canvasBaseColor,
+    isLight ? '#f1f5f9' : '#0f172a',
+  );
+
+  // Optional segmented dynamic effects sanitization
+  let dynamicEffects: SkinDynamicEffects | undefined;
+  const rawDyn =
+    obj.dynamicEffects && typeof obj.dynamicEffects === 'object'
+      ? (obj.dynamicEffects as Record<string, unknown>)
+      : null;
+  if (rawDyn && rawDyn.enabled !== false) {
+    const rawPulse =
+      rawDyn.opacityPulse && typeof rawDyn.opacityPulse === 'object'
+        ? (rawDyn.opacityPulse as Record<string, unknown>)
+        : {};
+    const trackMin = safeNumber(rawPulse.trackMin, 0.35, 1.0, 0.74);
+    const trackMax = safeNumber(rawPulse.trackMax, trackMin, 1.0, 0.96);
+    const tileMin = safeNumber(rawPulse.tileMin, 0.55, 1.0, 0.85);
+    const tileMax = safeNumber(rawPulse.tileMax, tileMin, 1.0, 1.0);
+
+    const rawMotion =
+      rawDyn.backgroundMotion && typeof rawDyn.backgroundMotion === 'object'
+        ? (rawDyn.backgroundMotion as Record<string, unknown>)
+        : {};
+    const rawPalette = Array.isArray(rawMotion.palette) ? rawMotion.palette : [];
+    const palette: [string, string, string] = [
+      safeColor(rawPalette[0], canvasBaseColor),
+      safeColor(rawPalette[1], accentHex),
+      safeColor(rawPalette[2], safeColor(rawCanvas.tileHoldColor, '#10b981')),
+    ];
+
+    const rawSections = Array.isArray(rawDyn.sections) ? rawDyn.sections : [];
+    const sections: SkinDynamicSectionEffect[] = [];
+    for (const item of rawSections.slice(0, 12)) {
+      if (!item || typeof item !== 'object') continue;
+      const s = item as Record<string, unknown>;
+      const intensity = safeEnum(s.intensity, VALID_SECTION_INTENSITIES, 'groove');
+      const startRatio =
+        typeof s.startRatio === 'number' && Number.isFinite(s.startRatio)
+          ? Math.max(0, Math.min(1, s.startRatio))
+          : undefined;
+      const endRatio =
+        typeof s.endRatio === 'number' && Number.isFinite(s.endRatio)
+          ? Math.max(0, Math.min(1, s.endRatio))
+          : undefined;
+      sections.push({
+        intensity,
+        startRatio,
+        endRatio,
+        trackOpacity: safeNumber(s.trackOpacity, 0.35, 1.0, 0.85),
+        tileOpacity: safeNumber(s.tileOpacity, 0.55, 1.0, 0.96),
+        bgColorA: safeColor(s.bgColorA, palette[0]),
+        bgColorB: safeColor(s.bgColorB, palette[1]),
+        accentOverride:
+          typeof s.accentOverride === 'string' && VALID_COLOR_RE.test(s.accentOverride.trim())
+            ? s.accentOverride.trim()
+            : undefined,
+        backdropModeOverride:
+          typeof s.backdropModeOverride === 'string' &&
+          VALID_BACKDROP_MODES.has(s.backdropModeOverride as SkinBackdropMode) &&
+          s.backdropModeOverride !== 'image'
+            ? (s.backdropModeOverride as SkinBackdropMode)
+            : undefined,
+        ambientOverride:
+          typeof s.ambientOverride === 'string' &&
+          VALID_AMBIENT_EFFECTS.has(s.ambientOverride as SkinAmbientEffect)
+            ? (s.ambientOverride as SkinAmbientEffect)
+            : undefined,
+        pulseIntensity: safeNumber(s.pulseIntensity, 0, 1.5, 0.75),
+        scanlineBoost:
+          s.scanlineBoost !== undefined ? safeNumber(s.scanlineBoost, 0, 0.2, 0) : undefined,
+      });
+    }
+
+    dynamicEffects = {
+      enabled: true,
+      opacityPulse: {
+        trackMin,
+        trackMax,
+        tileMin,
+        tileMax,
+        speedHz: safeNumber(rawPulse.speedHz, 0.15, 3.0, 0.75),
+        beatReactive: Boolean(rawPulse.beatReactive ?? true),
+      },
+      backgroundMotion: {
+        mode: safeEnum(rawMotion.mode, VALID_BG_MOTION_MODES, 'aurora-shift'),
+        palette,
+        speed: safeNumber(rawMotion.speed, 0.1, 2.5, 0.6),
+        beatFlashStrength: safeNumber(rawMotion.beatFlashStrength, 0, 0.6, 0.25),
+      },
+      sections,
+    };
+  }
 
   return {
     id:
@@ -530,10 +931,7 @@ export function sanitizeGameSkinPack(
       hudStyle: safeEnum(rawUi.hudStyle, VALID_HUD_STYLES, 'clean'),
       backdropMode,
       backdropUrl,
-      canvasBaseColor: safeColor(
-        rawUi.canvasBaseColor,
-        isLight ? '#f1f5f9' : '#0f172a',
-      ),
+      canvasBaseColor,
       scrimTop: safeColor(
         rawUi.scrimTop,
         isLight ? 'rgba(255,255,255,0.22)' : 'rgba(8,12,26,0.45)',
@@ -633,6 +1031,7 @@ export function sanitizeGameSkinPack(
         fontStyle === 'pixel' ? 'checker-pulse' : 'gradient-beam',
       ),
     },
+    ...(dynamicEffects ? { dynamicEffects } : {}),
   };
 }
 
@@ -752,6 +1151,39 @@ Return ONLY a single valid JSON object (no markdown, no explanation) matching th
     "scanlineOpacity": 0..0.22,
     "pixelateCanvas": true or false,
     "laneHighlightStyle": "gradient-beam" | "pixel-flash" | "checker-pulse"
+  },
+  "dynamicEffects": {
+    "enabled": true,
+    "opacityPulse": {
+      "trackMin": 0.68..0.88,
+      "trackMax": 0.90..1.0,
+      "tileMin": 0.80..0.94,
+      "tileMax": 0.96..1.0,
+      "speedHz": 0.4..1.5,
+      "beatReactive": true
+    },
+    "backgroundMotion": {
+      "mode": "aurora-shift" | "hue-cycle" | "pulse-gradient" | "warp-grid",
+      "palette": ["#hex", "#hex", "#hex"],
+      "speed": 0.3..1.5,
+      "beatFlashStrength": 0.1..0.45
+    },
+    "sections": [
+      {
+        "intensity": "calm" | "groove" | "chorus" | "drop",
+        "startRatio": 0.0..1.0 (optional timeline slice),
+        "endRatio": 0.0..1.0 (optional timeline slice),
+        "trackOpacity": 0.65..0.98,
+        "tileOpacity": 0.82..1.0,
+        "bgColorA": "#hex",
+        "bgColorB": "#hex",
+        "accentOverride": "#hex",
+        "backdropModeOverride": "procedural-waves" | "procedural-grid" | "procedural-pixel-sky",
+        "ambientOverride": "motes" | "pixel-stars" | "rain-streaks" | "equalizer-blocks",
+        "pulseIntensity": 0.2..1.4,
+        "scanlineBoost": 0..0.15
+      }
+    ]
   }
 }
-Ensure falling tiles ALWAYS have strong contrast against trackBg so players can read fast notes effortlessly.`;
+Provide 4 dynamicEffects.sections matching calm, groove, chorus, and drop so background colors, opacity breathing, and ambient mood evolve smoothly with the song sections while keeping falling tiles crisp and readable against trackBg.`;

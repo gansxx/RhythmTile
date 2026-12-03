@@ -130,7 +130,8 @@ export class RhythmAudioPlayer {
     if (
       typeof maxDurationSec === 'number' &&
       maxDurationSec >= 10 &&
-      decoded.audioBuffer.duration > maxDurationSec + 1.5
+      maxDurationSec <= 40 &&
+      decoded.audioBuffer.duration > maxDurationSec + 25
     ) {
       return this.trimDecodedAudio(decoded.audioBuffer, maxDurationSec);
     }
@@ -247,6 +248,162 @@ export class RhythmAudioPlayer {
     this.isPlaying = true;
   }
 
+  /**
+   * Downsamples up to `maxDurationSec` of an AudioBuffer into a compact 16kHz mono WAV
+   * base64 string for fast Gemini multimodal audio analysis (hybrid skin / AI remix).
+   */
+  public encodeAudioBufferToCompactBase64Wav(
+    sourceBuffer: AudioBuffer,
+    maxDurationSec = 45,
+  ): { base64: string; mimeType: string } {
+    const srcRate = sourceBuffer.sampleRate;
+    const targetRate = 16000;
+    const maxFrames = Math.min(sourceBuffer.length, Math.floor(maxDurationSec * srcRate));
+    const channels = sourceBuffer.numberOfChannels;
+    const step = srcRate / targetRate;
+    const outLen = Math.max(1, Math.floor(maxFrames / step));
+    const mono = new Float32Array(outLen);
+
+    const chData: Float32Array[] = [];
+    for (let c = 0; c < channels; c++) chData.push(sourceBuffer.getChannelData(c));
+
+    for (let i = 0; i < outLen; i++) {
+      const idx = Math.min(maxFrames - 1, Math.floor(i * step));
+      let sum = 0;
+      for (let c = 0; c < channels; c++) sum += chData[c][idx];
+      mono[i] = sum / channels;
+    }
+
+    const wavBytes = encodeWavBuffer(mono, targetRate);
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < wavBytes.length; i += chunk) {
+      bin += String.fromCharCode(...wavBytes.subarray(i, i + chunk));
+    }
+    return {
+      base64: btoa(bin),
+      mimeType: 'audio/wav',
+    };
+  }
+
+  // --- Live PCM Streaming Queue for Lyria RealTime Arcade Mode ---
+  private liveStreamActive = false;
+  private liveStreamStartCtxTime = 0;
+  private liveNextPlayCtxTime = 0;
+  private liveStreamSongCursorSec = 0;
+  private liveScheduledSources = new Set<AudioBufferSourceNode>();
+  private liveRecordedChunks: Float32Array[] = [];
+  private liveRecordedSampleRate = 22050;
+
+  public startLiveStream(lookaheadSec = 1.8): void {
+    const ctx = this.ensureContext();
+    this.stopSourceOnly();
+    this.clearLiveSources();
+    this.liveStreamActive = true;
+    this.liveStreamStartCtxTime = ctx.currentTime;
+    this.liveNextPlayCtxTime = ctx.currentTime + lookaheadSec;
+    this.liveStreamSongCursorSec = lookaheadSec;
+    this.liveRecordedChunks = [];
+    this.liveRecordedSampleRate = 22050;
+    this.isPlaying = true;
+    this.startedAtCtxTime = ctx.currentTime;
+    this.offsetSec = 0;
+  }
+
+  public enqueueLivePcmChunk(
+    left: Float32Array,
+    right: Float32Array,
+    mono: Float32Array,
+    sampleRate: number,
+  ): { chunkStartSongTimeSec: number; durationSec: number } {
+    const ctx = this.ensureContext();
+    if (!this.liveStreamActive || left.length === 0) {
+      return { chunkStartSongTimeSec: this.liveStreamSongCursorSec, durationSec: 0 };
+    }
+
+    const buf = ctx.createBuffer(2, left.length, sampleRate);
+    buf.getChannelData(0).set(left);
+    buf.getChannelData(1).set(right);
+
+    const chunkDur = buf.duration;
+    const minPlayAt = ctx.currentTime + 0.08;
+    if (this.liveNextPlayCtxTime < minPlayAt) {
+      this.liveNextPlayCtxTime = minPlayAt;
+    }
+
+    const chunkStartSongTimeSec = this.liveNextPlayCtxTime - this.liveStreamStartCtxTime;
+
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(this.musicGain!);
+    this.liveScheduledSources.add(src);
+    src.onended = () => {
+      this.liveScheduledSources.delete(src);
+    };
+    src.start(this.liveNextPlayCtxTime);
+
+    this.liveNextPlayCtxTime += chunkDur;
+    this.liveStreamSongCursorSec = chunkStartSongTimeSec + chunkDur;
+
+    // Record downsampled 22050Hz mono copy for compact offline WAV saving
+    const ratio = sampleRate / this.liveRecordedSampleRate;
+    const dsLen = Math.max(1, Math.floor(mono.length / ratio));
+    const ds = new Float32Array(dsLen);
+    for (let i = 0; i < dsLen; i++) {
+      ds[i] = mono[Math.min(mono.length - 1, Math.floor(i * ratio))];
+    }
+    this.liveRecordedChunks.push(ds);
+
+    return { chunkStartSongTimeSec, durationSec: chunkDur };
+  }
+
+  public stopLiveStreamAndBuildRecording(): {
+    audioBuffer: AudioBuffer;
+    wavBytes: ArrayBuffer;
+    durationSec: number;
+  } | null {
+    this.liveStreamActive = false;
+    this.isPlaying = false;
+    this.clearLiveSources();
+
+    const totalLen = this.liveRecordedChunks.reduce((acc, c) => acc + c.length, 0);
+    if (totalLen < this.liveRecordedSampleRate * 1.0) {
+      this.liveRecordedChunks = [];
+      return null;
+    }
+
+    const merged = new Float32Array(totalLen);
+    let offset = 0;
+    for (const chunk of this.liveRecordedChunks) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    }
+    this.liveRecordedChunks = [];
+
+    const ctx = this.ensureContext();
+    const audioBuffer = ctx.createBuffer(1, merged.length, this.liveRecordedSampleRate);
+    audioBuffer.getChannelData(0).set(merged);
+
+    const wavUint8 = encodeWavBuffer(merged, this.liveRecordedSampleRate);
+    return {
+      audioBuffer,
+      wavBytes: new Uint8Array(wavUint8).buffer,
+      durationSec: audioBuffer.duration,
+    };
+  }
+
+  private clearLiveSources(): void {
+    for (const src of this.liveScheduledSources) {
+      try {
+        src.stop();
+        src.disconnect();
+      } catch {
+        // Ignore already-stopped source errors
+      }
+    }
+    this.liveScheduledSources.clear();
+  }
+
   public pauseTrack(): number {
     if (!this.isPlaying || !this.ctx) return this.offsetSec;
     const elapsed = this.ctx.currentTime - this.startedAtCtxTime;
@@ -263,6 +420,8 @@ export class RhythmAudioPlayer {
 
   public stopTrack(): void {
     this.stopSourceOnly();
+    this.clearLiveSources();
+    this.liveStreamActive = false;
     this.isPlaying = false;
     this.offsetSec = 0;
     this.activeLoop = false;

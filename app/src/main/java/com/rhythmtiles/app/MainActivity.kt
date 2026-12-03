@@ -26,6 +26,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var secureKeyStore: SecureKeyStore
     private lateinit var nativeLyriaService: NativeLyriaService
+    private lateinit var nativeLyriaRealtimeClient: NativeLyriaRealtimeClient
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
 
     private val audioFilePicker =
@@ -37,12 +38,22 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+    private val multiImagePicker =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
+            val callback = filePathCallback
+            filePathCallback = null
+            if (callback != null) {
+                callback.onReceiveValue(uris.toTypedArray())
+            }
+        }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         secureKeyStore = SecureKeyStore(applicationContext)
         nativeLyriaService = NativeLyriaService(secureKeyStore)
+        nativeLyriaRealtimeClient = NativeLyriaRealtimeClient(secureKeyStore)
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val insetsController = WindowInsetsControllerCompat(window, window.decorView)
@@ -133,7 +144,15 @@ class MainActivity : AppCompatActivity() {
                 ): Boolean {
                     this@MainActivity.filePathCallback?.onReceiveValue(null)
                     this@MainActivity.filePathCallback = filePathCallback
-                    audioFilePicker.launch(arrayOf("audio/*", "*/*"))
+                    val acceptTypes = fileChooserParams?.acceptTypes?.joinToString(",")?.lowercase().orEmpty()
+                    val wantsImages = acceptTypes.contains("image") || acceptTypes.contains(".jpg") || acceptTypes.contains(".png") || acceptTypes.contains(".webp")
+                    if (wantsImages) {
+                        multiImagePicker.launch(arrayOf("image/*"))
+                    } else if (acceptTypes.contains("json")) {
+                        audioFilePicker.launch(arrayOf("application/json", "text/*", "*/*"))
+                    } else {
+                        audioFilePicker.launch(arrayOf("audio/*", "*/*"))
+                    }
                     return true
                 }
             }
@@ -156,6 +175,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         filePathCallback?.onReceiveValue(null)
         filePathCallback = null
+        nativeLyriaRealtimeClient.shutdown()
         nativeLyriaService.shutdown()
         webView.removeJavascriptInterface("RhythmAndroidBridge")
         webView.destroy()
@@ -292,6 +312,59 @@ class MainActivity : AppCompatActivity() {
             nativeLyriaService.generateSkinAsync(requestJson.orEmpty()) { resultJson ->
                 dispatchAsyncResult(safeId, resultJson)
             }
+        }
+
+        @JavascriptInterface
+        fun enhanceMusicPrompt(requestId: String?, requestJson: String?) {
+            val safeId = requestId?.trim().orEmpty()
+            if (!safeRequestIdRegex.matches(safeId)) return
+            nativeLyriaService.enhancePromptAsync(requestJson.orEmpty()) { resultJson ->
+                dispatchAsyncResult(safeId, resultJson)
+            }
+        }
+
+        @JavascriptInterface
+        fun buildRemixBlueprint(requestId: String?, requestJson: String?) {
+            val safeId = requestId?.trim().orEmpty()
+            if (!safeRequestIdRegex.matches(safeId)) return
+            nativeLyriaService.buildRemixBlueprintAsync(requestJson.orEmpty()) { resultJson ->
+                dispatchAsyncResult(safeId, resultJson)
+            }
+        }
+
+        @JavascriptInterface
+        fun generateRogueIdea(requestId: String?, requestJson: String?) {
+            val safeId = requestId?.trim().orEmpty()
+            if (!safeRequestIdRegex.matches(safeId)) return
+            nativeLyriaService.generateRogueIdeaAsync(requestJson.orEmpty()) { resultJson ->
+                dispatchAsyncResult(safeId, resultJson)
+            }
+        }
+
+        @JavascriptInterface
+        fun startRealtimeMusic(sessionId: String?, requestJson: String?) {
+            val safeId = sessionId?.trim().orEmpty()
+            if (!safeRequestIdRegex.matches(safeId)) return
+            nativeLyriaRealtimeClient.start(safeId, requestJson.orEmpty()) { sid, eventJson ->
+                val quotedId = JSONObject.quote(sid)
+                val quotedPayload = JSONObject.quote(eventJson.toString())
+                val script = "window.__rhythmAndroidRealtimeEvent?.($quotedId, $quotedPayload);"
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        webView.evaluateJavascript(script, null)
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun sendRealtimeMusicCommand(commandJson: String?) {
+            nativeLyriaRealtimeClient.sendCommand(commandJson.orEmpty())
+        }
+
+        @JavascriptInterface
+        fun stopRealtimeMusic() {
+            nativeLyriaRealtimeClient.stop()
         }
 
         @JavascriptInterface
