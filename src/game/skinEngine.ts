@@ -11,6 +11,13 @@ export type SkinBackdropMode =
   | 'procedural-waves'
   | 'solid';
 
+export type SkinBackdropImageMotion =
+  | 'none'
+  | 'ken-burns'
+  | 'parallax-drift'
+  | 'beat-zoom'
+  | 'breathing-pan';
+
 export type SkinTileShape =
   | 'rounded'
   | 'pixel-bevel'
@@ -96,6 +103,8 @@ export interface GameSkinPack {
     hudStyle: SkinHudStyle;
     backdropMode: SkinBackdropMode;
     backdropUrl?: string;
+    backdropImageMotion?: SkinBackdropImageMotion;
+    backdropImageAssetId?: string;
     canvasBaseColor: string;
     scrimTop: string;
     scrimBottom: string;
@@ -159,6 +168,13 @@ const VALID_BACKDROP_MODES = new Set<SkinBackdropMode>([
   'procedural-grid',
   'procedural-waves',
   'solid',
+]);
+const VALID_BACKDROP_IMAGE_MOTIONS = new Set<SkinBackdropImageMotion>([
+  'none',
+  'ken-burns',
+  'parallax-drift',
+  'beat-zoom',
+  'breathing-pan',
 ]);
 const VALID_TILE_SHAPES = new Set<SkinTileShape>([
   'rounded',
@@ -238,7 +254,25 @@ function safeLocalBackdropUrl(val: unknown): string | undefined {
   if (/^\/src\/assets\/images\/[a-zA-Z0-9._-]+\.(jpg|jpeg|png|webp)$/.test(trimmed)) {
     return trimmed;
   }
+  if (/^\/assets\/[a-zA-Z0-9._/-]+\.(jpg|jpeg|png|webp)$/.test(trimmed)) {
+    return trimmed;
+  }
+  if (
+    /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]{16,}$/i.test(trimmed) &&
+    trimmed.length <= 4_500_000
+  ) {
+    return trimmed;
+  }
+  if (/^blob:(https?:\/\/|capacitor:\/\/|appassets\.androidplatform\.net)/i.test(trimmed)) {
+    return trimmed;
+  }
   return undefined;
+}
+
+function safeBackdropAssetId(val: unknown): string | undefined {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  return /^[a-zA-Z0-9_-]{4,64}$/.test(trimmed) ? trimmed : undefined;
 }
 
 export const PIXEL_ARCADE_SKIN: GameSkinPack = {
@@ -787,12 +821,16 @@ export function sanitizeGameSkinPack(
   const isLight = Boolean(obj.isLight);
 
   const backdropUrl = safeLocalBackdropUrl(rawUi.backdropUrl);
+  const backdropImageAssetId = safeBackdropAssetId(rawUi.backdropImageAssetId);
+  const backdropImageMotion = rawUi.backdropImageMotion
+    ? safeEnum(rawUi.backdropImageMotion, VALID_BACKDROP_IMAGE_MOTIONS, 'ken-burns')
+    : undefined;
   let backdropMode = safeEnum(
     rawUi.backdropMode,
     VALID_BACKDROP_MODES,
-    backdropUrl ? 'image' : 'procedural-grid',
+    backdropUrl || backdropImageAssetId ? 'image' : 'procedural-grid',
   );
-  if (backdropMode === 'image' && !backdropUrl) {
+  if (backdropMode === 'image' && !backdropUrl && !backdropImageAssetId) {
     backdropMode = 'procedural-pixel-sky';
   }
 
@@ -931,6 +969,8 @@ export function sanitizeGameSkinPack(
       hudStyle: safeEnum(rawUi.hudStyle, VALID_HUD_STYLES, 'clean'),
       backdropMode,
       backdropUrl,
+      ...(backdropImageMotion ? { backdropImageMotion } : {}),
+      ...(backdropImageAssetId ? { backdropImageAssetId } : {}),
       canvasBaseColor,
       scrimTop: safeColor(
         rawUi.scrimTop,
@@ -1111,6 +1151,7 @@ Return ONLY a single valid JSON object (no markdown, no explanation) matching th
     "surfacePattern": "none" | "scanlines" | "pixel-grid" | "paper-grain" | "circuit",
     "hudStyle": "clean" | "arcade-cabinet" | "minimal-line" | "glass",
     "backdropMode": "procedural-pixel-sky" | "procedural-grid" | "procedural-waves" | "solid",
+    "backdropImageMotion": "ken-burns" | "parallax-drift" | "beat-zoom" | "breathing-pan" | "none",
     "canvasBaseColor": "#hex",
     "scrimTop": "rgba(...)",
     "scrimBottom": "rgba(...)",

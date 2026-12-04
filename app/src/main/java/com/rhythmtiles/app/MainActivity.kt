@@ -288,10 +288,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun cancelRequest(requestId: String?) {
+            val safeId = requestId?.trim().orEmpty()
+            if (!safeRequestIdRegex.matches(safeId)) return
+            nativeLyriaService.cancelRequest(safeId)
+        }
+
+        @JavascriptInterface
         fun generateLyriaMusic(requestId: String?, requestJson: String?) {
             val safeId = requestId?.trim().orEmpty()
             if (!safeRequestIdRegex.matches(safeId)) return
-            nativeLyriaService.generateAsync(requestJson.orEmpty()) { resultJson ->
+            nativeLyriaService.generateAsync(safeId, requestJson.orEmpty()) { resultJson ->
                 dispatchAsyncResult(safeId, resultJson)
             }
         }
@@ -300,7 +307,7 @@ class MainActivity : AppCompatActivity() {
         fun classifyMusic(requestId: String?, requestJson: String?) {
             val safeId = requestId?.trim().orEmpty()
             if (!safeRequestIdRegex.matches(safeId)) return
-            nativeLyriaService.classifyMusicAsync(requestJson.orEmpty()) { resultJson ->
+            nativeLyriaService.classifyMusicAsync(safeId, requestJson.orEmpty()) { resultJson ->
                 dispatchAsyncResult(safeId, resultJson)
             }
         }
@@ -309,7 +316,25 @@ class MainActivity : AppCompatActivity() {
         fun generateAiSkin(requestId: String?, requestJson: String?) {
             val safeId = requestId?.trim().orEmpty()
             if (!safeRequestIdRegex.matches(safeId)) return
-            nativeLyriaService.generateSkinAsync(requestJson.orEmpty()) { resultJson ->
+            nativeLyriaService.generateSkinAsync(safeId, requestJson.orEmpty()) { resultJson ->
+                dispatchAsyncResult(safeId, resultJson)
+            }
+        }
+
+        @JavascriptInterface
+        fun generateBackdropImage(requestId: String?, requestJson: String?) {
+            val safeId = requestId?.trim().orEmpty()
+            if (!safeRequestIdRegex.matches(safeId)) return
+            nativeLyriaService.generateBackdropImageAsync(safeId, requestJson.orEmpty()) { resultJson ->
+                dispatchAsyncResult(safeId, resultJson)
+            }
+        }
+
+        @JavascriptInterface
+        fun updateUserPreference(requestId: String?, requestJson: String?) {
+            val safeId = requestId?.trim().orEmpty()
+            if (!safeRequestIdRegex.matches(safeId)) return
+            nativeLyriaService.updatePreferenceAsync(safeId, requestJson.orEmpty()) { resultJson ->
                 dispatchAsyncResult(safeId, resultJson)
             }
         }
@@ -318,7 +343,7 @@ class MainActivity : AppCompatActivity() {
         fun enhanceMusicPrompt(requestId: String?, requestJson: String?) {
             val safeId = requestId?.trim().orEmpty()
             if (!safeRequestIdRegex.matches(safeId)) return
-            nativeLyriaService.enhancePromptAsync(requestJson.orEmpty()) { resultJson ->
+            nativeLyriaService.enhancePromptAsync(safeId, requestJson.orEmpty()) { resultJson ->
                 dispatchAsyncResult(safeId, resultJson)
             }
         }
@@ -327,7 +352,7 @@ class MainActivity : AppCompatActivity() {
         fun buildRemixBlueprint(requestId: String?, requestJson: String?) {
             val safeId = requestId?.trim().orEmpty()
             if (!safeRequestIdRegex.matches(safeId)) return
-            nativeLyriaService.buildRemixBlueprintAsync(requestJson.orEmpty()) { resultJson ->
+            nativeLyriaService.buildRemixBlueprintAsync(safeId, requestJson.orEmpty()) { resultJson ->
                 dispatchAsyncResult(safeId, resultJson)
             }
         }
@@ -336,8 +361,31 @@ class MainActivity : AppCompatActivity() {
         fun generateRogueIdea(requestId: String?, requestJson: String?) {
             val safeId = requestId?.trim().orEmpty()
             if (!safeRequestIdRegex.matches(safeId)) return
-            nativeLyriaService.generateRogueIdeaAsync(requestJson.orEmpty()) { resultJson ->
+            nativeLyriaService.generateRogueIdeaAsync(safeId, requestJson.orEmpty()) { resultJson ->
                 dispatchAsyncResult(safeId, resultJson)
+            }
+        }
+
+        @JavascriptInterface
+        fun shareTextExport(filename: String?, content: String?): Boolean {
+            val body = content.orEmpty()
+            if (body.isBlank()) return false
+            val title = filename?.trim().orEmpty().ifEmpty { "rhythmtile-error-log.txt" }
+            return try {
+                val shareIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(android.content.Intent.EXTRA_SUBJECT, title)
+                    putExtra(android.content.Intent.EXTRA_TEXT, body)
+                }
+                val chooser = android.content.Intent.createChooser(shareIntent, "导出 $title")
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        startActivity(chooser)
+                    }
+                }
+                true
+            } catch (_: Exception) {
+                false
             }
         }
 

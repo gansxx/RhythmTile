@@ -1009,5 +1009,179 @@ test('Test 17: Arcade RealTime director mutates prompts/BPM/speed and LiveChunkO
   assert.equal(timedEnd.outcome, 'victory');
 });
 
+test('Test 18: Track sorting puts newest created tracks first and preference prompt builder injects taste cleanly', async () => {
+  const { sortStagesNewestFirst, applyUserPreferenceToPrompt } = await import(
+    './preferenceUtils'
+  );
+  const builtins = pickDefaultThreeStages(20261129, 1.0);
+  const olderCustom = {
+    ...builtins[0],
+    id: 'lyria-old',
+    source: 'lyria' as const,
+    stageNumber: 4,
+    createdAt: 1700000001000,
+  };
+  const newerCustom = {
+    ...builtins[0],
+    id: 'lyria-new',
+    source: 'lyria' as const,
+    stageNumber: 5,
+    createdAt: 1700000099000,
+  };
+
+  const sorted = sortStagesNewestFirst([builtins[0], olderCustom, builtins[1], newerCustom]);
+  assert.equal(sorted[0].id, 'lyria-new');
+  assert.equal(sorted[1].id, 'lyria-old');
+  assert.equal(sorted[2].id, builtins[0].id);
+  assert.equal(sorted[3].id, builtins[1].id);
+
+  const injected = applyUserPreferenceToPrompt('Synthwave night run', {
+    summary: '偏爱 135 BPM 日系电音与钢琴主音',
+    autoInjectToPrompts: true,
+  });
+  assert.ok(injected.includes('Synthwave night run'));
+  assert.ok(injected.includes('135 BPM'));
+
+  const disabled = applyUserPreferenceToPrompt('Synthwave night run', {
+    summary: '偏爱 135 BPM 日系电音与钢琴主音',
+    autoInjectToPrompts: false,
+  });
+  assert.equal(disabled, 'Synthwave night run');
+});
+
+test('Test 19: Dynamic image backdrop skin sanitization & default opt-out toggle for image gen model', async () => {
+  const { sanitizeGameSkinPack } = await import('./skinEngine');
+  const { DEFAULT_AI_PROVIDER_PREFS } = await import('../utils/storage');
+
+  assert.equal(DEFAULT_AI_PROVIDER_PREFS.enableImageGenForSkins, false);
+  assert.equal(DEFAULT_AI_PROVIDER_PREFS.geminiImageModel, 'gemini-nano-banana-2.1');
+
+  const safeWithImg = sanitizeGameSkinPack({
+    name: '极光壁纸皮肤',
+    ui: {
+      backdropMode: 'image',
+      backdropUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ',
+      backdropImageMotion: 'beat-zoom',
+      backdropImageAssetId: 'bg-1700000123-42',
+    },
+  });
+  assert.equal(safeWithImg.ui.backdropMode, 'image');
+  assert.equal(safeWithImg.ui.backdropImageMotion, 'beat-zoom');
+  assert.equal(safeWithImg.ui.backdropImageAssetId, 'bg-1700000123-42');
+  assert.ok(safeWithImg.ui.backdropUrl?.startsWith('data:image/png;base64,'));
+
+  const evilExternal = sanitizeGameSkinPack({
+    name: 'Evil Remote',
+    ui: {
+      backdropMode: 'image',
+      backdropUrl: 'https://evil.example/bg.png',
+    },
+  });
+  assert.equal(evilExternal.ui.backdropUrl, undefined);
+  assert.notEqual(evilExternal.ui.backdropMode, 'image');
+});
+
+test('Test 20: Newly generated Rogue stage resets cleanly at t=0 without premature miss gameover', () => {
+  const stages = pickDefaultThreeStages(20261129, 1.0);
+  const stage3 = stages[2];
+  const stage4 = stages[0];
+  assert.ok(stage3.chart && stage4.chart);
+
+  // Stage 3 reaches near-end song time
+  const eng3 = new RhythmGameEngine(stage3.chart, stage3.starThresholds, 0, {
+    mode: 'rogue',
+    rogueDepth: 3,
+    initialLives: 3,
+  });
+  const lateTime = stage3.chart.durationSec - 0.1;
+  eng3.tick(lateTime, 0.016);
+
+  // Stage 4 launches freshly at t=0: verify first ticks do not inherit late time or fail
+  const eng4 = new RhythmGameEngine(stage4.chart, stage4.starThresholds, 0, {
+    mode: 'rogue',
+    rogueDepth: 4,
+    initialLives: 3,
+  });
+  const t0 = eng4.tick(0, 0.016);
+  assert.equal(t0.outcome, 'playing');
+  assert.equal(t0.newlyMissed.length, 0);
+  assert.equal(eng4.lives, 3);
+});
+
+test('Test 21: Built-in error logger redacts API keys and formats TXT/JSON exports', async () => {
+  const {
+    clearErrorLogs,
+    formatErrorLogsAsJson,
+    formatErrorLogsAsText,
+    logAppError,
+    redactSensitiveText,
+  } = await import('../utils/errorLogger');
+
+  clearErrorLogs();
+  const sampleSecret = 'AIzaSyD-RealLookingTestKey1234567890abcdef';
+  const sampleOpenAi = 'sk-proj-TestSecretKey9876543210abcdef';
+  const redacted = redactSensitiveText(`Gemini=${sampleSecret} OpenAI=${sampleOpenAi}`);
+  assert.ok(!redacted.includes(sampleSecret));
+  assert.ok(!redacted.includes(sampleOpenAi));
+  assert.ok(redacted.includes('[REDACTED_GEMINI_KEY]'));
+  assert.ok(redacted.includes('[REDACTED_API_KEY]'));
+
+  logAppError('test.suite', new Error(`Request failed with ${sampleSecret}`), { code: 'TEST_ERR' });
+  const txt = formatErrorLogsAsText({ platform: 'test' });
+  const json = formatErrorLogsAsJson({ platform: 'test' });
+  assert.ok(!txt.includes(sampleSecret));
+  assert.ok(!json.includes(sampleSecret));
+  const parsed = JSON.parse(json) as { logs: Array<{ source: string; code?: string }> };
+  assert.equal(parsed.logs.length, 1);
+  assert.equal(parsed.logs[0].source, 'test.suite');
+  assert.equal(parsed.logs[0].code, 'TEST_ERR');
+  clearErrorLogs();
+});
+
+test('Test 22: Early cancel aborts Android native request and invokes cancelRequest bridge', async () => {
+  const { isAbortError, requestLyriaMusic } = await import('../utils/androidBridge');
+  const globalAny = globalThis as unknown as {
+    window?: Record<string, unknown>;
+  };
+  const prevWindow = globalAny.window;
+  let cancelledId = '';
+  const fakeWindow: Record<string, unknown> = {
+    RhythmAndroidBridge: {
+      isNativeAndroid: () => true,
+      generateLyriaMusic: () => {
+        // Deliberately never resolves (simulating hung connection)
+      },
+      cancelRequest: (reqId: string) => {
+        cancelledId = reqId;
+      },
+    },
+  };
+  globalAny.window = fakeWindow;
+  try {
+    const controller = new AbortController();
+    const promise = requestLyriaMusic(
+      {
+        prompt: 'Test cancel',
+        model: 'lyria-3.5',
+        bpmHint: 120,
+        durationSec: 90,
+      },
+      { signal: controller.signal },
+    );
+    queueMicrotask(() => controller.abort());
+    await assert.rejects(
+      () => promise,
+      (err: unknown) => {
+        assert.ok(isAbortError(err));
+        return true;
+      },
+    );
+    assert.ok(cancelledId.startsWith('lyria_'));
+  } finally {
+    globalAny.window = prevWindow;
+  }
+});
+
+
 
 

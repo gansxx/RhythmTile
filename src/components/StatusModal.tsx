@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   ArrowRight,
   Award,
   CheckCircle2,
@@ -11,7 +12,10 @@ import {
   Save,
   Sparkles,
   Star,
+  ThumbsDown,
+  ThumbsUp,
   Trophy,
+  X,
   Zap,
 } from 'lucide-react';
 import { ACHIEVEMENT_CATALOG, computeMasteryRank } from '../game/engagement';
@@ -37,9 +41,12 @@ interface StatusModalProps {
   rogueGeneratingBranch?: boolean;
   rogueBranchNote?: string | null;
   rogueBranchError?: string | null;
+  rogueBranchSlow?: boolean;
   arcadeSavedTrackTitle?: string | null;
   onRogueChooseBranch?: (choice: RogueBranchChoice) => void;
+  onCancelRogueBranch?: () => void;
   onRogueContinueLocal?: () => void;
+  onSetTrackFeedback?: (stage: StageConfig, feedback: 'like' | 'dislike' | null) => void;
   onFinishArcade?: () => void;
   onResume: () => void;
   onRestart: () => void;
@@ -68,9 +75,12 @@ export function StatusModal({
   rogueGeneratingBranch = false,
   rogueBranchNote = null,
   rogueBranchError = null,
+  rogueBranchSlow = false,
   arcadeSavedTrackTitle = null,
   onRogueChooseBranch,
+  onCancelRogueBranch,
   onRogueContinueLocal,
+  onSetTrackFeedback,
   onFinishArcade,
   onResume,
   onRestart,
@@ -375,11 +385,32 @@ export function StatusModal({
 
             {rogueGeneratingBranch && (
               <div
-                className="skin-card p-2.5 flex items-center gap-2 text-xs font-semibold"
+                className="skin-card p-2.5 space-y-2 text-xs font-semibold"
                 style={{ backgroundColor: skin.ui.surfaceAltBg, color: skin.ui.accentHex }}
               >
-                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-                <span>{rogueBranchNote || '正在生成下一关音乐...'}</span>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                    <span className="truncate">{rogueBranchNote || '正在生成下一关音乐...'}</span>
+                  </div>
+                  {onCancelRogueBranch && (
+                    <button
+                      type="button"
+                      onClick={onCancelRogueBranch}
+                      className="skin-btn h-7 px-2 text-[11px] font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                      style={{ borderColor: skin.ui.dangerHex, color: skin.ui.dangerHex }}
+                    >
+                      <X className="w-3 h-3" />
+                      <span>提前结束</span>
+                    </button>
+                  )}
+                </div>
+                {rogueBranchSlow && (
+                  <div className="flex items-center gap-1.5 text-[11px]" style={{ color: '#fbbf24' }}>
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>后端模型响应较慢，可继续等待或点击“提前结束”中止请求。</span>
+                  </div>
+                )}
               </div>
             )}
 
@@ -388,6 +419,41 @@ export function StatusModal({
                 {rogueBranchError}
               </div>
             )}
+          </div>
+        )}
+
+        {/* Track Like/Dislike Feedback on Victory / Gameover (#3) */}
+        {phase !== 'paused' && onSetTrackFeedback && (
+          <div className="flex items-center justify-center gap-2">
+            <span className="text-[11px]" style={{ color: skin.ui.textMuted }}>
+              觉得这首歌怎么样？
+            </span>
+            <button
+              type="button"
+              onClick={() => onSetTrackFeedback(stage, stage.feedback === 'like' ? null : 'like')}
+              className="skin-btn h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+              style={{
+                backgroundColor: stage.feedback === 'like' ? 'rgba(16, 185, 129, 0.16)' : skin.ui.surfaceAltBg,
+                borderColor: stage.feedback === 'like' ? '#10b981' : skin.ui.borderColor,
+                color: stage.feedback === 'like' ? '#34d399' : skin.ui.textMuted,
+              }}
+            >
+              <ThumbsUp className="w-3.5 h-3.5" />
+              <span>喜欢</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onSetTrackFeedback(stage, stage.feedback === 'dislike' ? null : 'dislike')}
+              className="skin-btn h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+              style={{
+                backgroundColor: stage.feedback === 'dislike' ? 'rgba(244, 63, 94, 0.16)' : skin.ui.surfaceAltBg,
+                borderColor: stage.feedback === 'dislike' ? '#f43f5e' : skin.ui.borderColor,
+                color: stage.feedback === 'dislike' ? '#fb7185' : skin.ui.textMuted,
+              }}
+            >
+              <ThumbsDown className="w-3.5 h-3.5" />
+              <span>不喜欢</span>
+            </button>
           </div>
         )}
 

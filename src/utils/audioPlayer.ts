@@ -423,6 +423,8 @@ export class RhythmAudioPlayer {
     this.clearLiveSources();
     this.liveStreamActive = false;
     this.isPlaying = false;
+    this.activeBuffer = null;
+    this.startedAtCtxTime = 0;
     this.offsetSec = 0;
     this.activeLoop = false;
   }

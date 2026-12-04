@@ -1,9 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Dices,
   Download,
   GitBranch,
+  Heart,
+  Image as ImageIcon,
   ImagePlus,
   Loader2,
   Music2,
@@ -11,6 +14,7 @@ import {
   Play,
   RotateCcw,
   Settings,
+  Sliders,
   Sparkles,
   Trash2,
   Upload,
@@ -23,13 +27,10 @@ import {
   AI_PROMPT_TEMPLATES,
   DEFAULT_AI_DURATION_SEC,
   generateRandomAiMusicIdea,
-  resolveLyriaModelForDuration,
   type AiDurationSec,
   type AiPromptCategory,
 } from '../game/aiPromptLibrary';
-import { analyzeAudioBuffer } from '../game/audioAnalyzer';
-import { classifyMusicLightweight, MUSIC_CATEGORY_MAP } from '../game/musicTaxonomy';
-import { generateProportionalChart } from '../game/rhythmGenerator';
+import { applyUserPreferenceToPrompt } from '../game/preferenceUtils';
 import {
   drawProceduralBackdrop,
   drawSkinHitRing,
@@ -43,25 +44,43 @@ import {
   SAMPLE_SKIN_PACKS,
   sanitizeGameSkinPack,
   type GameSkinPack,
+  type SkinBackdropImageMotion,
   type SkinSectionIntensity,
 } from '../game/skinEngine';
 import { VISUAL_THEME_LIST } from '../game/themes';
 import type {
   AiStyleProviderPrefs,
+  BackgroundMusicJob,
   RatioScalePreset,
   StageConfig,
   ThemeId,
+  UserMusicPreference,
 } from '../game/types';
 import {
   buildAiRemixBlueprint,
-  classifyMusicWithDecisionModel,
   enhanceMusicPrompt,
   generateAiSkinPack,
-  requestLyriaMusic,
+  generateSkinBackdropImage,
+  isAbortError,
   type LyriaImageInput,
 } from '../utils/androidBridge';
 import { audioPlayer } from '../utils/audioPlayer';
-import { triggerFileDownload } from '../utils/storage';
+import {
+  exportTextFileCrossPlatform,
+  saveSkinBackdropImage,
+} from '../utils/storage';
+
+export interface StartBgMusicRequest {
+  prompt: string;
+  titleHint: string;
+  bpmHint: number;
+  durationSec: AiDurationSec;
+  autoPlay: boolean;
+  autoGenerateSkin: boolean;
+  images?: LyriaImageInput[];
+  remixOfId?: string;
+  includeUserPreference?: boolean;
+}
 
 interface AiWorkshopViewProps {
   initialSubTab?: 'skin' | 'music';
@@ -70,6 +89,14 @@ interface AiWorkshopViewProps {
   stages: StageConfig[];
   defaultRatioScale: RatioScalePreset;
   aiProviderPrefs: AiStyleProviderPrefs;
+  userMusicPreference: UserMusicPreference;
+  onSaveUserMusicPreference: (next: UserMusicPreference) => void;
+  preferenceSyncing?: boolean;
+  backgroundMusicJobs: BackgroundMusicJob[];
+  onStartBackgroundMusicGeneration: (req: StartBgMusicRequest) => void;
+  onCancelBackgroundMusicJob: (jobId: string) => void;
+  onDismissBackgroundMusicJob: (jobId: string) => void;
+  onPlayStageById: (stageId: string) => void;
   sessionGeminiKey: string;
   sessionOpenAiKey: string;
   hasAndroidGeminiKey: boolean;
@@ -79,13 +106,6 @@ interface AiWorkshopViewProps {
   onResetToTheme: (themeId: ThemeId) => void;
   onAddCustomSkin: (skin: GameSkinPack) => void;
   onDeleteCustomSkin: (skinId: string) => void;
-  onAdoptAiTrack: (
-    stage: StageConfig,
-    audioBuffer: AudioBuffer,
-    audioBytes: ArrayBuffer,
-    mimeType: string,
-    autoPlay: boolean,
-  ) => void;
   onResolveTrackAudioBuffer: (stage: StageConfig) => Promise<AudioBuffer | null>;
   onGoToSettings: () => void;
 }
@@ -168,6 +188,16 @@ function SkinLivePreviewCanvas({ skin }: { skin: GameSkinPack }) {
     const intensities: SkinSectionIntensity[] = ['calm', 'groove', 'chorus', 'drop'];
     let lastLabelIdx = -1;
 
+    let backdropImg: HTMLImageElement | null = null;
+    let backdropLoaded = false;
+    if (skin.ui.backdropMode === 'image' && skin.ui.backdropUrl) {
+      backdropImg = new Image();
+      backdropImg.onload = () => {
+        backdropLoaded = true;
+      };
+      backdropImg.src = skin.ui.backdropUrl;
+    }
+
     const draw = (nowMs: number) => {
       const t = (nowMs - startMs) / 1000;
       const w = canvas.clientWidth || 320;
@@ -197,7 +227,43 @@ function SkinLivePreviewCanvas({ skin }: { skin: GameSkinPack }) {
 
       ctx.clearRect(0, 0, w, h);
 
-      if (skin.ui.backdropMode !== 'image' || dynFrame.enabled) {
+      if (skin.ui.backdropMode === 'image' && backdropImg && backdropLoaded) {
+        ctx.fillStyle = skin.ui.canvasBaseColor;
+        ctx.fillRect(0, 0, w, h);
+        const motion = skin.ui.backdropImageMotion ?? (dynFrame.enabled ? 'ken-burns' : 'none');
+        const imgAspect = (backdropImg.width || 1) / Math.max(1, backdropImg.height || 1);
+        const viewAspect = w / Math.max(1, h);
+        const drawW = imgAspect > viewAspect ? h * imgAspect : w;
+        const drawH = imgAspect > viewAspect ? h : w / imgAspect;
+        let sc = 1.06;
+        let ox = 0;
+        let oy = 0;
+        if (motion === 'beat-zoom') {
+          sc = 1.06 + beatPulse * 0.06;
+        } else if (motion === 'parallax-drift') {
+          sc = 1.1;
+          ox = Math.sin(t * 0.5) * 10;
+          oy = Math.cos(t * 0.38) * 7;
+        } else if (motion === 'breathing-pan') {
+          sc = 1.08 + Math.sin(t * 0.7) * 0.035;
+          oy = Math.sin(t * 0.45) * 6;
+        } else if (motion === 'ken-burns') {
+          sc = 1.1 + Math.sin(t * 0.25) * 0.04;
+          ox = Math.sin(t * 0.2) * 8;
+          oy = Math.cos(t * 0.15) * 5;
+        }
+        ctx.save();
+        ctx.translate(w * 0.5 + ox, h * 0.5 + oy);
+        ctx.scale(sc, sc);
+        ctx.drawImage(backdropImg, -drawW * 0.5, -drawH * 0.5, drawW, drawH);
+        ctx.restore();
+        if (dynFrame.enabled) {
+          ctx.save();
+          ctx.globalAlpha = 0.28;
+          drawProceduralBackdrop(ctx, w, h, skin, t, beatPulse, dynFrame);
+          ctx.restore();
+        }
+      } else if (skin.ui.backdropMode !== 'image' || dynFrame.enabled) {
         drawProceduralBackdrop(ctx, w, h, skin, t, beatPulse, dynFrame);
       } else {
         ctx.fillStyle = skin.ui.canvasBaseColor;
@@ -327,6 +393,14 @@ export function AiWorkshopView({
   stages,
   defaultRatioScale,
   aiProviderPrefs,
+  userMusicPreference,
+  onSaveUserMusicPreference,
+  preferenceSyncing = false,
+  backgroundMusicJobs,
+  onStartBackgroundMusicGeneration,
+  onCancelBackgroundMusicJob,
+  onDismissBackgroundMusicJob,
+  onPlayStageById,
   sessionGeminiKey,
   sessionOpenAiKey,
   hasAndroidGeminiKey,
@@ -336,15 +410,25 @@ export function AiWorkshopView({
   onResetToTheme,
   onAddCustomSkin,
   onDeleteCustomSkin,
-  onAdoptAiTrack,
   onResolveTrackAudioBuffer,
   onGoToSettings,
 }: AiWorkshopViewProps) {
   const [subTab, setSubTab] = useState<'skin' | 'music'>(initialSubTab);
 
-  // Skin Generator state
+  // Skin Generator + 2nd-pass refinement + reference images state
+  const [skinGenMode, setSkinGenMode] = useState<'create' | 'refine'>('create');
+  const [refineTargetSkinId, setRefineTargetSkinId] = useState<string>(activeSkin.id);
+  const [overwriteRefinedSkin, setOverwriteRefinedSkin] = useState<boolean>(false);
+  const [backdropMotion, setBackdropMotion] = useState<SkinBackdropImageMotion>('ken-burns');
   const [skinPrompt, setSkinPrompt] = useState(SKIN_STYLE_PROMPTS[0].prompt);
+  const [skinRefImages, setSkinRefImages] = useState<
+    Array<LyriaImageInput & { previewUrl: string; name: string }>
+  >([]);
+  const skinRefImageInputRef = useRef<HTMLInputElement | null>(null);
+  const skinAbortRef = useRef<AbortController | null>(null);
   const [generatingSkin, setGeneratingSkin] = useState(false);
+  const [skinStatusNote, setSkinStatusNote] = useState<string | null>(null);
+  const [skinSlowSec, setSkinSlowSec] = useState<number | null>(null);
   const [skinFeedback, setSkinFeedback] = useState<string | null>(null);
   const [skinError, setSkinError] = useState<string | null>(null);
   const skinImportRef = useRef<HTMLInputElement | null>(null);
@@ -357,9 +441,18 @@ export function AiWorkshopView({
   const [musicBpmHint, setMusicBpmHint] = useState<number>(AI_PROMPT_TEMPLATES[0].bpmHint);
   const [musicDuration, setMusicDuration] = useState<AiDurationSec>(DEFAULT_AI_DURATION_SEC);
   const [autoGenerateSkin, setAutoGenerateSkin] = useState<boolean>(true);
+  const [usePreferenceForMusic, setUsePreferenceForMusic] = useState<boolean>(
+    userMusicPreference.autoInjectToPrompts,
+  );
+  const [prefDraft, setPrefDraft] = useState<string>(userMusicPreference.summary);
+  const [prefSavedMsg, setPrefSavedMsg] = useState<string | null>(null);
   const [enhanceWithLyrics, setEnhanceWithLyrics] = useState<boolean>(false);
   const [enhancingPrompt, setEnhancingPrompt] = useState<boolean>(false);
-  const [generatingMusic, setGeneratingMusic] = useState(false);
+  const [enhanceSlowSec, setEnhanceSlowSec] = useState<number | null>(null);
+  const enhanceAbortRef = useRef<AbortController | null>(null);
+  const [preparingRemix, setPreparingRemix] = useState(false);
+  const [remixSlowSec, setRemixSlowSec] = useState<number | null>(null);
+  const remixAbortRef = useRef<AbortController | null>(null);
   const [musicStageNote, setMusicStageNote] = useState<string | null>(null);
   const [musicError, setMusicError] = useState<string | null>(null);
 
@@ -378,42 +471,182 @@ export function AiWorkshopView({
   }, [initialSubTab]);
 
   useEffect(() => {
+    setPrefDraft(userMusicPreference.summary);
+  }, [userMusicPreference.summary]);
+
+  useEffect(() => {
     if (!remixSourceId && stages[0]?.id) {
       setRemixSourceId(stages[0].id);
     }
   }, [remixSourceId, stages]);
+
+  const allEditableSkins = [...customSkins, ...SAMPLE_SKIN_PACKS];
+  const refineBaseSkin =
+    allEditableSkins.find((s) => s.id === refineTargetSkinId) ?? activeSkin;
 
   const activeProviderReady =
     aiProviderPrefs.provider === 'openai'
       ? Boolean(sessionOpenAiKey.trim() || hasAndroidOpenAiKey)
       : Boolean(sessionGeminiKey.trim() || hasAndroidGeminiKey || envGeminiConfigured);
 
+  const handleSelectSkinRefImages = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []).slice(0, 2 - skinRefImages.length);
+    e.target.value = '';
+    if (files.length === 0) return;
+    try {
+      const compressed = await Promise.all(
+        files.map(async (f) => {
+          const item = await compressImageFileToJpeg(f);
+          return {
+            ...item,
+            previewUrl: `data:${item.mimeType};base64,${item.dataBase64}`,
+            name: f.name,
+          };
+        }),
+      );
+      setSkinRefImages((prev) => [...prev, ...compressed].slice(0, 2));
+      setSkinError(null);
+    } catch {
+      setSkinError('参考图片读取或压缩失败，请选择 JPG / PNG / WebP 图片。');
+    }
+  };
+
   const handleGenerateDynamicSkin = async () => {
-    if (!skinPrompt.trim()) return;
+    const isRefine = skinGenMode === 'refine';
+    if (!skinPrompt.trim() && skinRefImages.length === 0) {
+      setSkinError('请输入风格描述（或调整要求），或者上传参考图片。');
+      return;
+    }
+
+    const controller = new AbortController();
+    skinAbortRef.current = controller;
     setGeneratingSkin(true);
+    setSkinSlowSec(null);
     setSkinError(null);
     setSkinFeedback(null);
+    setSkinStatusNote(
+      isRefine
+        ? `正在基于「${refineBaseSkin.name}」执行 2 次微调...`
+        : '正在调用 AI 设计分段动态皮肤结构与视觉配色...',
+    );
 
     try {
-      const resp = await generateAiSkinPack({
-        prompt: skinPrompt.trim(),
-        provider: aiProviderPrefs.provider,
-        geminiModel: aiProviderPrefs.geminiModel,
-        openaiBaseUrl: aiProviderPrefs.openaiBaseUrl,
-        openaiModel: aiProviderPrefs.openaiModel,
-        geminiApiKey: sessionGeminiKey,
-        openaiApiKey: sessionOpenAiKey,
-      });
+      const refPayload = skinRefImages.map(({ mimeType, dataBase64 }) => ({
+        mimeType,
+        dataBase64,
+      }));
+      const resp = await generateAiSkinPack(
+        {
+          prompt: skinPrompt.trim(),
+          provider: aiProviderPrefs.provider,
+          geminiModel: aiProviderPrefs.geminiModel,
+          openaiBaseUrl: aiProviderPrefs.openaiBaseUrl,
+          openaiModel: aiProviderPrefs.openaiModel,
+          geminiApiKey: sessionGeminiKey,
+          openaiApiKey: sessionOpenAiKey,
+          baseSkin: isRefine ? refineBaseSkin : undefined,
+          referenceImages: refPayload.length > 0 ? refPayload : undefined,
+        },
+        {
+          signal: controller.signal,
+          slowThresholdMs: 10_000,
+          onSlowResponse: (sec) => setSkinSlowSec(sec),
+        },
+      );
 
-      onAddCustomSkin(resp.skin);
-      onSelectSkin(resp.skin);
+      let finalSkin: GameSkinPack = resp.skin;
+      if (isRefine && overwriteRefinedSkin && refineBaseSkin.author !== 'builtin' && refineBaseSkin.author !== 'sample') {
+        finalSkin = {
+          ...finalSkin,
+          id: refineBaseSkin.id,
+        };
+      }
+
+      // Preserve existing backdrop image on 2nd-pass refine unless image gen produces a new one
+      if (
+        isRefine &&
+        refineBaseSkin.ui.backdropMode === 'image' &&
+        refineBaseSkin.ui.backdropUrl &&
+        !aiProviderPrefs.enableImageGenForSkins
+      ) {
+        finalSkin = {
+          ...finalSkin,
+          ui: {
+            ...finalSkin.ui,
+            backdropMode: 'image',
+            backdropUrl: refineBaseSkin.ui.backdropUrl,
+            backdropImageAssetId: refineBaseSkin.ui.backdropImageAssetId,
+            backdropImageMotion: refineBaseSkin.ui.backdropImageMotion ?? backdropMotion,
+          },
+        };
+      }
+
+      // Opt-in image generation model (#5 & #9): ONLY runs when explicitly enabled in Settings!
+      let generatedBgNote = '';
+      if (aiProviderPrefs.enableImageGenForSkins && !controller.signal.aborted) {
+        try {
+          setSkinSlowSec(null);
+          setSkinStatusNote(`正在调用生图模型 (${aiProviderPrefs.geminiImageModel}) 绘制动态壁纸背景...`);
+          const bgResp = await generateSkinBackdropImage(
+            {
+              prompt:
+                skinPrompt.trim() ||
+                `${finalSkin.name} · ${finalSkin.description}`,
+              skinName: finalSkin.name,
+              styleTag: finalSkin.styleTag,
+              palette: [
+                finalSkin.ui.canvasBaseColor,
+                finalSkin.ui.accentHex,
+                finalSkin.canvas.tileFillTop,
+              ],
+              model: aiProviderPrefs.geminiImageModel,
+              referenceImages: refPayload.length > 0 ? refPayload : undefined,
+              userApiKey: sessionGeminiKey,
+            },
+            {
+              signal: controller.signal,
+              slowThresholdMs: 10_000,
+              onSlowResponse: (sec) => setSkinSlowSec(sec),
+            },
+          );
+          const assetId = `bg-${Date.now()}-${Math.floor(Math.random() * 999)}`;
+          await saveSkinBackdropImage(assetId, bgResp.dataUrl, bgResp.mimeType);
+          finalSkin = sanitizeGameSkinPack(
+            {
+              ...finalSkin,
+              ui: {
+                ...finalSkin.ui,
+                backdropMode: 'image',
+                backdropUrl: bgResp.dataUrl,
+                backdropImageAssetId: assetId,
+                backdropImageMotion: backdropMotion,
+              },
+            },
+            { id: finalSkin.id, author: finalSkin.author },
+          );
+          generatedBgNote = ` + 动态壁纸(${bgResp.model})`;
+        } catch (bgErr) {
+          if (isAbortError(bgErr)) throw bgErr;
+          generatedBgNote = '（生图模型跳过，保留程序化动态背景）';
+        }
+      }
+
+      onAddCustomSkin(finalSkin);
+      onSelectSkin(finalSkin);
       setSkinFeedback(
-        `已通过 ${resp.provider === 'openai' ? 'OpenAI 兼容 API' : 'Gemini'} (${resp.model}) 生成并应用「${resp.skin.name}」分段动态皮肤！`,
+        `${isRefine ? '2 次微调完成' : '已生成并应用'}「${finalSkin.name}」(${resp.model}${generatedBgNote})！`,
       );
     } catch (err) {
-      setSkinError(err instanceof Error ? err.message : 'AI 动态风格生成失败。');
+      if (isAbortError(err)) {
+        setSkinFeedback('已提前结束样式生成请求。');
+      } else {
+        setSkinError(err instanceof Error ? err.message : 'AI 动态风格生成失败。');
+      }
     } finally {
+      skinAbortRef.current = null;
       setGeneratingSkin(false);
+      setSkinStatusNote(null);
+      setSkinSlowSec(null);
     }
   };
 
@@ -436,25 +669,42 @@ export function AiWorkshopView({
 
   const handleEnhancePrompt = async () => {
     if (!musicPrompt.trim()) return;
+    const controller = new AbortController();
+    enhanceAbortRef.current = controller;
     setEnhancingPrompt(true);
+    setEnhanceSlowSec(null);
     setMusicError(null);
     setMusicStageNote('正在使用最低功耗 Gemini (3.1 Flash-Lite) 优化增强提示词...');
     try {
-      const res = await enhanceMusicPrompt({
-        prompt: musicPrompt.trim(),
-        durationSec: musicDuration,
-        bpmHint: musicBpmHint,
-        withLyrics: enhanceWithLyrics,
-        userApiKey: sessionGeminiKey,
-      });
+      const res = await enhanceMusicPrompt(
+        {
+          prompt: musicPrompt.trim(),
+          durationSec: musicDuration,
+          bpmHint: musicBpmHint,
+          withLyrics: enhanceWithLyrics,
+          userPreference: usePreferenceForMusic ? userMusicPreference.summary : '',
+          userApiKey: sessionGeminiKey,
+        },
+        {
+          signal: controller.signal,
+          slowThresholdMs: 10_000,
+          onSlowResponse: (sec) => setEnhanceSlowSec(sec),
+        },
+      );
       setMusicPrompt(res.enhancedPrompt);
       if (res.suggestedTitle) setMusicTitle(res.suggestedTitle);
       if (res.suggestedBpm) setMusicBpmHint(res.suggestedBpm);
       setMusicStageNote(`提示词已由 ${res.model} 优化增强！`);
     } catch (err) {
-      setMusicError(err instanceof Error ? err.message : '提示词增强失败。');
+      if (isAbortError(err)) {
+        setMusicStageNote('已提前结束提示词增强请求。');
+      } else {
+        setMusicError(err instanceof Error ? err.message : '提示词增强失败。');
+      }
     } finally {
+      enhanceAbortRef.current = null;
       setEnhancingPrompt(false);
+      setEnhanceSlowSec(null);
     }
   };
 
@@ -481,7 +731,7 @@ export function AiWorkshopView({
     }
   };
 
-  const runLyriaGeneration = async (
+  const dispatchBackgroundMusic = (
     promptText: string,
     titleHint: string,
     bpmHint: number,
@@ -492,161 +742,29 @@ export function AiWorkshopView({
       remixOfId?: string;
     },
   ) => {
-    setGeneratingMusic(true);
     setMusicError(null);
-    const hasImages = Boolean(options?.images && options.images.length > 0);
-    const model = resolveLyriaModelForDuration(durationSec, hasImages);
-    setMusicStageNote(`正在调用 ${model} 创作约 ${durationSec} 秒音乐...`);
-
-    try {
-      const res = await requestLyriaMusic({
-        prompt: promptText,
-        model,
-        bpmHint,
-        durationSec,
-        titleHint,
-        images: options?.images,
-        userApiKey: sessionGeminiKey,
-      });
-
-      setMusicStageNote('正在解码音频、提取节拍并自动编谱...');
-      let audioBuffer: AudioBuffer;
-      let rawBytes: ArrayBuffer;
-      let finalMimeType = res.mimeType;
-      if (res.kind === 'bytes') {
-        const decoded = await audioPlayer.decodeAudioBytes(res.audioBytes, res.mimeType, durationSec);
-        audioBuffer = decoded.audioBuffer;
-        rawBytes = decoded.rawBytes;
-        finalMimeType = decoded.mimeType;
-      } else {
-        const decoded = await audioPlayer.decodeDataUrl(res.audioDataUrl, durationSec);
-        audioBuffer = decoded.audioBuffer;
-        rawBytes = decoded.rawBytes;
-        finalMimeType = decoded.mimeType;
-      }
-      void finalMimeType;
-
-      const analysis = analyzeAudioBuffer(audioBuffer);
-      const chart = generateProportionalChart(analysis, {
-        ratioScale: defaultRatioScale,
-        seed: Math.floor(Date.now() % 100000),
-      });
-
-      let categoryRes = classifyMusicLightweight({
-        title: titleHint,
-        prompt: promptText,
-        bpm: analysis.detectedBpm,
-        features: analysis.features,
-      });
-      let finalMethod: 'gemini-decision-1' | 'acoustic-lite' = 'acoustic-lite';
-      try {
-        setMusicStageNote('正在调用 Google Decision Model 自动分类曲风...');
-        const dec = await classifyMusicWithDecisionModel({
-          title: titleHint,
-          prompt: promptText,
-          lyrics: res.lyrics,
-          bpm: analysis.detectedBpm,
-          brightness: analysis.features.brightness,
-          bassRatio: analysis.features.bassRatio,
-          dynamicRange: analysis.features.dynamicRange,
-          averageEnergy: analysis.features.averageEnergy,
-          userApiKey: sessionGeminiKey,
-        });
-        categoryRes = {
-          category: dec.category,
-          confidence: dec.confidence,
-          method: 'acoustic-lite',
-        };
-        finalMethod = 'gemini-decision-1';
-      } catch {
-        // Decision Model optional
-      }
-
-      // Synchronous hybrid dynamic skin generation if toggled on
-      let matchedSkinId: string | undefined;
-      if (autoGenerateSkin) {
-        try {
-          setMusicStageNote('正在由 AI 分析音乐节奏与分段氛围，同步生成动态风格模板...');
-          const compactAudio = audioPlayer.encodeAudioBufferToCompactBase64Wav(audioBuffer, 45);
-          const totalDur = Math.max(1, analysis.durationSec);
-          const energySections = analysis.sections.slice(0, 8).map((s) => ({
-            intensity: s.intensity,
-            startRatio: Number((s.startSec / totalDur).toFixed(3)),
-            endRatio: Number((s.endSec / totalDur).toFixed(3)),
-            meanEnergy: Number(s.meanEnergy.toFixed(2)),
-          }));
-          const skinResp = await generateAiSkinPack({
-            prompt: `Matching visual skin for song "${titleHint}" (${MUSIC_CATEGORY_MAP[categoryRes.category].label}, ${analysis.detectedBpm} BPM): ${promptText.slice(0, 260)}`,
-            provider: aiProviderPrefs.provider,
-            geminiModel: aiProviderPrefs.geminiModel,
-            openaiBaseUrl: aiProviderPrefs.openaiBaseUrl,
-            openaiModel: aiProviderPrefs.openaiModel,
-            geminiApiKey: sessionGeminiKey,
-            openaiApiKey: sessionOpenAiKey,
-            audioBase64: compactAudio.base64,
-            audioMimeType: compactAudio.mimeType,
-            musicMeta: {
-              title: titleHint,
-              bpm: analysis.detectedBpm,
-              category: MUSIC_CATEGORY_MAP[categoryRes.category].label,
-              prompt: promptText.slice(0, 280),
-              lyrics: res.lyrics?.slice(0, 180),
-            },
-            energySections,
-          });
-          onAddCustomSkin(skinResp.skin);
-          onSelectSkin(skinResp.skin);
-          matchedSkinId = skinResp.skin.id;
-        } catch {
-          // Graceful fallback: music creation still succeeds if skin call fails
-        }
-      }
-
-      const maxPossibleScore = Math.max(2400, chart.tiles.length * 360);
-      const newStage: StageConfig = {
-        id: `lyria-${Date.now()}-${Math.floor(Math.random() * 999)}`,
-        stageNumber: 99,
-        title: titleHint.trim().slice(0, 32) || 'AI 原创音律',
-        subtitle: `AI 作曲 · ${analysis.detectedBpm} BPM · ${Math.round(analysis.durationSec)}s`,
-        composerTag: `Lyria (${res.model})`,
-        source: 'lyria',
-        difficultyLabel: options?.remixOfId
-          ? `AI Remix · ${defaultRatioScale}x`
-          : `AI 原创 · ${defaultRatioScale}x`,
-        targetScore: Math.round(maxPossibleScore * 0.62),
-        starThresholds: [
-          Math.round(maxPossibleScore * 0.35),
-          Math.round(maxPossibleScore * 0.62),
-          Math.round(maxPossibleScore * 0.85),
-        ],
-        themeId: analysis.suggestedThemeId,
-        defaultSkinId: matchedSkinId,
-        ratioScale: defaultRatioScale,
-        bpm: analysis.detectedBpm,
-        durationSec: analysis.durationSec,
-        lyrics: res.lyrics,
-        aiPrompt: promptText,
-        remixOfId: options?.remixOfId,
-        chart,
-        analysis,
-        persistedOffline: true,
-        category: categoryRes.category,
-        categoryConfidence: categoryRes.confidence,
-        categoryMethod: finalMethod,
-        createdAt: Date.now(),
-      };
-
-      onAdoptAiTrack(newStage, audioBuffer, rawBytes, res.mimeType, autoPlay);
-      setMusicStageNote(
-        `已完成「${newStage.title}」并保存至本地曲库（${MUSIC_CATEGORY_MAP[categoryRes.category].label}${
-          matchedSkinId ? ' · 已同步绑定专属动态风格' : ''
-        }）。`,
-      );
-    } catch (err) {
-      setMusicError(err instanceof Error ? err.message : 'AI 音乐生成失败。');
-    } finally {
-      setGeneratingMusic(false);
-    }
+    const effectivePrompt = applyUserPreferenceToPrompt(
+      promptText,
+      {
+        summary: prefDraft.trim() || userMusicPreference.summary,
+        autoInjectToPrompts: usePreferenceForMusic,
+      },
+      usePreferenceForMusic,
+    );
+    onStartBackgroundMusicGeneration({
+      prompt: effectivePrompt,
+      titleHint,
+      bpmHint,
+      durationSec,
+      autoPlay,
+      autoGenerateSkin,
+      images: options?.images,
+      remixOfId: options?.remixOfId,
+      includeUserPreference: usePreferenceForMusic,
+    });
+    setMusicStageNote(
+      `已提交后台任务「${titleHint || 'AI 原创音律'}」，可自由切换页面或演奏其他曲目，完成后将弹窗提示！`,
+    );
   };
 
   const handleRunAiAudioRemix = async (autoPlay: boolean) => {
@@ -656,7 +774,10 @@ export function AiWorkshopView({
       return;
     }
 
-    setGeneratingMusic(true);
+    const controller = new AbortController();
+    remixAbortRef.current = controller;
+    setPreparingRemix(true);
+    setRemixSlowSec(null);
     setMusicError(null);
     setMusicStageNote(`正在解析「${srcStage.title}」的音频与旋律结构...`);
 
@@ -664,20 +785,26 @@ export function AiWorkshopView({
       const buf = await onResolveTrackAudioBuffer(srcStage);
       const compact = buf ? audioPlayer.encodeAudioBufferToCompactBase64Wav(buf, 40) : null;
 
-      const blueprint = await buildAiRemixBlueprint({
-        sourceTitle: srcStage.title,
-        sourceBpm: srcStage.bpm,
-        sourcePrompt: srcStage.aiPrompt,
-        sourceLyrics: srcStage.lyrics,
-        remixDirection: remixDirection.trim() || REMIX_DIRECTION_PRESETS[0].dir,
-        targetDurationSec: musicDuration,
-        audioBase64: compact?.base64,
-        audioMimeType: compact?.mimeType,
-        userApiKey: sessionGeminiKey,
-      });
+      const blueprint = await buildAiRemixBlueprint(
+        {
+          sourceTitle: srcStage.title,
+          sourceBpm: srcStage.bpm,
+          sourcePrompt: srcStage.aiPrompt,
+          sourceLyrics: srcStage.lyrics,
+          remixDirection: remixDirection.trim() || REMIX_DIRECTION_PRESETS[0].dir,
+          targetDurationSec: musicDuration,
+          audioBase64: compact?.base64,
+          audioMimeType: compact?.mimeType,
+          userApiKey: sessionGeminiKey,
+        },
+        {
+          signal: controller.signal,
+          slowThresholdMs: 10_000,
+          onSlowResponse: (sec) => setRemixSlowSec(sec),
+        },
+      );
 
-      setMusicStageNote(`已生成听音重编蓝图（${blueprint.styleSummary}），正在由 Lyria 3.5 再创作...`);
-      await runLyriaGeneration(
+      dispatchBackgroundMusic(
         blueprint.remixPrompt,
         blueprint.suggestedTitle || `${srcStage.title} · Remix`,
         blueprint.suggestedBpm || srcStage.bpm,
@@ -686,8 +813,15 @@ export function AiWorkshopView({
         { remixOfId: srcStage.id },
       );
     } catch (err) {
-      setMusicError(err instanceof Error ? err.message : 'AI Remix 失败。');
-      setGeneratingMusic(false);
+      if (isAbortError(err)) {
+        setMusicStageNote('已提前结束 AI Remix 分析。');
+      } else {
+        setMusicError(err instanceof Error ? err.message : 'AI Remix 失败。');
+      }
+    } finally {
+      remixAbortRef.current = null;
+      setPreparingRemix(false);
+      setRemixSlowSec(null);
     }
   };
 
@@ -795,10 +929,11 @@ export function AiWorkshopView({
                   <button
                     type="button"
                     onClick={() => {
-                      const blob = new Blob([JSON.stringify(activeSkin, null, 2)], {
-                        type: 'application/json',
-                      });
-                      triggerFileDownload(blob, `${activeSkin.id}.skin.json`);
+                      exportTextFileCrossPlatform(
+                        `${activeSkin.id}.skin.json`,
+                        JSON.stringify(activeSkin, null, 2),
+                        'application/json;charset=utf-8',
+                      );
                     }}
                     className="skin-btn h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
                     style={{
@@ -955,7 +1090,7 @@ export function AiWorkshopView({
               </div>
             </section>
 
-            {/* AI Dynamic Skin Prompt Generator */}
+            {/* AI Dynamic Skin Prompt Generator + 2nd-Pass Refinement + Image Ref + Opt-In Image Gen */}
             <section className="skin-panel p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -963,7 +1098,7 @@ export function AiWorkshopView({
                     className="font-display text-sm sm:text-base font-extrabold"
                     style={{ color: activeSkin.ui.textPrimary }}
                   >
-                    AI 生成全新分段动态风格
+                    {skinGenMode === 'refine' ? '对现有风格执行 2 次微调' : 'AI 生成全新分段动态风格'}
                   </h2>
                   <p className="text-[11px]" style={{ color: activeSkin.ui.textMuted }}>
                     当前引擎：
@@ -1000,30 +1135,248 @@ export function AiWorkshopView({
                 </div>
               </div>
 
-              <div className="flex flex-wrap gap-1.5">
-                {SKIN_STYLE_PROMPTS.map((preset) => (
+              {/* Create vs 2nd-Pass Refinement Toggle (#4) */}
+              <div
+                className="grid grid-cols-2 p-1 border-solid"
+                style={{
+                  backgroundColor: activeSkin.ui.surfaceAltBg,
+                  borderColor: activeSkin.ui.borderColor,
+                  borderWidth: `${activeSkin.ui.borderWidthPx}px`,
+                  borderRadius: `${Math.min(10, activeSkin.ui.borderRadiusPx)}px`,
+                }}
+              >
+                <button
+                  type="button"
+                  data-testid="skin-mode-create"
+                  onClick={() => setSkinGenMode('create')}
+                  className="h-8 text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  style={{
+                    borderRadius: `${Math.max(0, Math.min(8, activeSkin.ui.borderRadiusPx - 2))}px`,
+                    backgroundColor: skinGenMode === 'create' ? activeSkin.ui.accentHex : 'transparent',
+                    color: skinGenMode === 'create' ? activeSkin.ui.accentTextHex : activeSkin.ui.textMuted,
+                  }}
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>全新生成风格</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="skin-mode-refine"
+                  onClick={() => {
+                    setSkinGenMode('refine');
+                    setRefineTargetSkinId(activeSkin.id);
+                    setSkinPrompt('');
+                  }}
+                  className="h-8 text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  style={{
+                    borderRadius: `${Math.max(0, Math.min(8, activeSkin.ui.borderRadiusPx - 2))}px`,
+                    backgroundColor: skinGenMode === 'refine' ? activeSkin.ui.accentHex : 'transparent',
+                    color: skinGenMode === 'refine' ? activeSkin.ui.accentTextHex : activeSkin.ui.textMuted,
+                  }}
+                >
+                  <Sliders className="w-3.5 h-3.5" />
+                  <span>2 次微调现有样式</span>
+                </button>
+              </div>
+
+              {skinGenMode === 'refine' && (
+                <div
+                  className="skin-card p-3 space-y-2"
+                  style={{ backgroundColor: activeSkin.ui.surfaceAltBg }}
+                  data-testid="skin-refine-options"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="text-xs font-semibold shrink-0" style={{ color: activeSkin.ui.textMuted }}>
+                      基于现有风格：
+                    </label>
+                    <select
+                      value={refineTargetSkinId}
+                      onChange={(e) => setRefineTargetSkinId(e.target.value)}
+                      className="skin-btn flex-1 h-8 px-2 text-xs outline-none"
+                      style={{
+                        backgroundColor: activeSkin.ui.surfaceBg,
+                        borderColor: activeSkin.ui.borderColor,
+                        color: activeSkin.ui.textPrimary,
+                      }}
+                    >
+                      {customSkins.length > 0 && (
+                        <optgroup label="我的定制皮肤">
+                          {customSkins.map((cs) => (
+                            <option key={cs.id} value={cs.id}>
+                              {cs.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      <optgroup label="预设动态皮肤">
+                        {SAMPLE_SKIN_PACKS.map((sp) => (
+                          <option key={sp.id} value={sp.id}>
+                            {sp.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    </select>
+                  </div>
+
+                  {refineBaseSkin.author !== 'builtin' && refineBaseSkin.author !== 'sample' && (
+                    <label className="flex items-center gap-2 text-[11px] cursor-pointer" style={{ color: activeSkin.ui.textMuted }}>
+                      <input
+                        type="checkbox"
+                        checked={overwriteRefinedSkin}
+                        onChange={(e) => setOverwriteRefinedSkin(e.target.checked)}
+                      />
+                      <span>直接覆盖更新原定制皮肤「{refineBaseSkin.name}」（不勾选则另存为新版本）</span>
+                    </label>
+                  )}
+                </div>
+              )}
+
+              {/* Image-Reference Skin Generation (#11) */}
+              <div
+                className="skin-card p-3 space-y-2"
+                style={{ backgroundColor: activeSkin.ui.surfaceAltBg }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs" style={{ color: activeSkin.ui.textMuted }}>
+                    <strong style={{ color: activeSkin.ui.textPrimary }}>风格参考图片（可选 1~2 张）</strong>
+                    <span> · AI 将结合图片色调与质感设计样式</span>
+                  </div>
+                  <input
+                    ref={skinRefImageInputRef}
+                    type="file"
+                    accept="image/*,.jpg,.jpeg,.png,.webp"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => void handleSelectSkinRefImages(e)}
+                  />
                   <button
-                    key={preset.label}
                     type="button"
-                    onClick={() => setSkinPrompt(preset.prompt)}
-                    className="skin-btn h-8 px-2.5 text-xs font-semibold cursor-pointer"
+                    data-testid="upload-skin-ref-image-btn"
+                    disabled={skinRefImages.length >= 2}
+                    onClick={() => skinRefImageInputRef.current?.click()}
+                    className="skin-btn h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                     style={{
-                      backgroundColor: activeSkin.ui.surfaceAltBg,
+                      backgroundColor: activeSkin.ui.surfaceBg,
+                      borderColor: activeSkin.ui.accentHex,
+                      color: activeSkin.ui.accentHex,
+                    }}
+                  >
+                    <ImagePlus className="w-3.5 h-3.5" />
+                    <span>添加参考图 ({skinRefImages.length}/2)</span>
+                  </button>
+                </div>
+
+                {skinRefImages.length > 0 && (
+                  <div className="flex gap-2">
+                    {skinRefImages.map((img, idx) => (
+                      <div
+                        key={`skinref-${idx}`}
+                        className="relative w-16 h-16 overflow-hidden border-solid"
+                        style={{
+                          borderColor: activeSkin.ui.borderColor,
+                          borderWidth: `${activeSkin.ui.borderWidthPx}px`,
+                          borderRadius: `${Math.min(8, activeSkin.ui.borderRadiusPx)}px`,
+                        }}
+                      >
+                        <img src={img.previewUrl} alt={img.name} className="w-full h-full object-cover" />
+                        <button
+                          type="button"
+                          aria-label="移除参考图"
+                          onClick={() =>
+                            setSkinRefImages((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          className="absolute top-0.5 right-0.5 w-5 h-5 rounded-full bg-black/75 text-white flex items-center justify-center cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Dynamic Image Generation Status Banner & Motion Mode (#5 & #9) */}
+              <div
+                className="skin-card p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                style={{ backgroundColor: activeSkin.ui.surfaceAltBg }}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <ImageIcon className="w-4 h-4 shrink-0" style={{ color: activeSkin.ui.accentHex }} />
+                  <span style={{ color: activeSkin.ui.textMuted }}>
+                    AI 生图动态背景：
+                    <strong
+                      style={{
+                        color: aiProviderPrefs.enableImageGenForSkins
+                          ? '#22c55e'
+                          : activeSkin.ui.textPrimary,
+                      }}
+                    >
+                      {aiProviderPrefs.enableImageGenForSkins
+                        ? `已开启 (${aiProviderPrefs.geminiImageModel})`
+                        : '已关闭（需在设置中开启）'}
+                    </strong>
+                  </span>
+                </div>
+                {aiProviderPrefs.enableImageGenForSkins ? (
+                  <select
+                    aria-label="动态背景运镜模式"
+                    value={backdropMotion}
+                    onChange={(e) => setBackdropMotion(e.target.value as SkinBackdropImageMotion)}
+                    className="skin-btn h-7 px-2 text-[11px] outline-none"
+                    style={{
+                      backgroundColor: activeSkin.ui.surfaceBg,
                       borderColor: activeSkin.ui.borderColor,
                       color: activeSkin.ui.textPrimary,
                     }}
                   >
-                    {preset.label}
+                    <option value="ken-burns">运镜：电影缓慢推进</option>
+                    <option value="beat-zoom">运镜：节拍重音缩放</option>
+                    <option value="parallax-drift">运镜：视差飘移</option>
+                    <option value="breathing-pan">运镜：呼吸感巡航</option>
+                    <option value="none">静态贴图</option>
+                  </select>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onGoToSettings}
+                    className="text-[11px] font-bold cursor-pointer"
+                    style={{ color: activeSkin.ui.accentHex }}
+                  >
+                    去设置开启 →
                   </button>
-                ))}
+                )}
               </div>
+
+              {skinGenMode === 'create' && (
+                <div className="flex flex-wrap gap-1.5">
+                  {SKIN_STYLE_PROMPTS.map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => setSkinPrompt(preset.prompt)}
+                      className="skin-btn h-8 px-2.5 text-xs font-semibold cursor-pointer"
+                      style={{
+                        backgroundColor: activeSkin.ui.surfaceAltBg,
+                        borderColor: activeSkin.ui.borderColor,
+                        color: activeSkin.ui.textPrimary,
+                      }}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               <textarea
                 rows={3}
                 data-testid="skin-prompt-input"
                 value={skinPrompt}
                 onChange={(e) => setSkinPrompt(e.target.value)}
-                placeholder="描述你想要的整体美学、方块几何形状、分段动态背景变换与透明度呼吸效果..."
+                placeholder={
+                  skinGenMode === 'refine'
+                    ? '输入你的 2 次调整要求（例如：把判定线改成金色激光、方块更圆润透亮、高潮段背景改为红紫霓虹...）'
+                    : '描述你想要的整体美学、方块几何形状、分段动态背景变换与透明度呼吸效果...'
+                }
                 className="skin-btn w-full p-3 text-xs sm:text-sm outline-none resize-none"
                 style={{
                   backgroundColor: activeSkin.ui.surfaceAltBg,
@@ -1032,20 +1385,56 @@ export function AiWorkshopView({
                 }}
               />
 
-              <button
-                type="button"
-                data-testid="generate-skin-btn"
-                disabled={generatingSkin || !skinPrompt.trim()}
-                onClick={() => void handleGenerateDynamicSkin()}
-                className="skin-accent-btn w-full min-h-[46px] text-sm font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-              >
-                {generatingSkin ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Sparkles className="w-4 h-4" />
+              <div className="flex flex-col sm:flex-row gap-2">
+                <button
+                  type="button"
+                  data-testid="generate-skin-btn"
+                  disabled={generatingSkin || (!skinPrompt.trim() && skinRefImages.length === 0)}
+                  onClick={() => void handleGenerateDynamicSkin()}
+                  className="skin-accent-btn flex-1 min-h-[46px] text-sm font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                >
+                  {generatingSkin ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-4 h-4" />
+                  )}
+                  <span>
+                    {generatingSkin
+                      ? skinStatusNote || 'AI 正在设计样式...'
+                      : skinGenMode === 'refine'
+                        ? '应用 2 次微调并更新预览'
+                        : 'AI 生成并立即应用动态风格'}
+                  </span>
+                </button>
+                {generatingSkin && (
+                  <button
+                    type="button"
+                    data-testid="cancel-skin-gen-btn"
+                    onClick={() => skinAbortRef.current?.abort()}
+                    className="skin-btn h-[46px] px-4 text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    style={{
+                      backgroundColor: activeSkin.ui.surfaceAltBg,
+                      borderColor: activeSkin.ui.dangerHex,
+                      color: activeSkin.ui.dangerHex,
+                    }}
+                  >
+                    <X className="w-4 h-4" />
+                    <span>提前结束</span>
+                  </button>
                 )}
-                <span>{generatingSkin ? 'AI 正在设计分段动态样式与方块...' : 'AI 生成并立即应用动态风格'}</span>
-              </button>
+              </div>
+
+              {generatingSkin && skinSlowSec !== null && (
+                <div
+                  className="skin-card p-2.5 flex items-center justify-between gap-2 text-xs"
+                  style={{ backgroundColor: activeSkin.ui.surfaceAltBg, borderColor: '#f59e0b', color: '#fbbf24' }}
+                >
+                  <div className="flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>已等待 {skinSlowSec}s，模型接口响应较慢，可随时点击“提前结束”。</span>
+                  </div>
+                </div>
+              )}
 
               {skinFeedback && (
                 <div className="text-xs font-medium" style={{ color: activeSkin.ui.accentHex }}>
@@ -1130,20 +1519,179 @@ export function AiWorkshopView({
 
                 <button
                   type="button"
-                  disabled={generatingMusic}
                   onClick={() => {
                     const idea = generateRandomAiMusicIdea(musicTitle);
                     setMusicComposeMode('text');
                     setMusicTitle(idea.title);
                     setMusicPrompt(idea.prompt);
                     setMusicBpmHint(idea.bpmHint);
-                    void runLyriaGeneration(idea.prompt, idea.title, idea.bpmHint, musicDuration, false);
+                    dispatchBackgroundMusic(idea.prompt, idea.title, idea.bpmHint, musicDuration, false);
                   }}
-                  className="skin-accent-btn h-10 px-3.5 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60"
+                  className="skin-accent-btn h-10 px-3.5 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                 >
                   <Dices className="w-4 h-4" />
-                  <span>随机灵感一键生成</span>
+                  <span>随机灵感一键后台生成</span>
                 </button>
+              </div>
+
+              {/* Active Background Music Tasks (#2 & #12) */}
+              {backgroundMusicJobs.length > 0 && (
+                <div className="space-y-2" data-testid="workshop-bg-music-jobs">
+                  {backgroundMusicJobs.map((job) => {
+                    const isRunning =
+                      job.status === 'generating' ||
+                      job.status === 'decoding' ||
+                      job.status === 'skinning';
+                    return (
+                      <div
+                        key={job.id}
+                        className="skin-card p-3 space-y-1.5 text-xs"
+                        style={{
+                          backgroundColor: activeSkin.ui.surfaceAltBg,
+                          borderColor:
+                            job.status === 'done'
+                              ? '#22c55e'
+                              : job.status === 'error'
+                                ? '#ef4444'
+                                : job.isSlow
+                                  ? '#f59e0b'
+                                  : activeSkin.ui.accentHex,
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            {isRunning ? (
+                              <Loader2 className="w-4 h-4 animate-spin shrink-0" style={{ color: activeSkin.ui.accentHex }} />
+                            ) : job.status === 'done' ? (
+                              <Check className="w-4 h-4 shrink-0" style={{ color: '#22c55e' }} />
+                            ) : (
+                              <AlertTriangle className="w-4 h-4 shrink-0" style={{ color: '#f87171' }} />
+                            )}
+                            <span className="font-bold truncate" style={{ color: activeSkin.ui.textPrimary }}>
+                              {job.title}
+                            </span>
+                            {isRunning && (
+                              <span className="font-mono-num text-[10px]" style={{ color: activeSkin.ui.textMuted }}>
+                                {job.elapsedSec}s
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {isRunning ? (
+                              <button
+                                type="button"
+                                onClick={() => onCancelBackgroundMusicJob(job.id)}
+                                className="skin-btn h-7 px-2 text-[11px] font-bold cursor-pointer"
+                                style={{ borderColor: activeSkin.ui.dangerHex, color: activeSkin.ui.dangerHex }}
+                              >
+                                提前结束
+                              </button>
+                            ) : (
+                              <>
+                                {job.status === 'done' && job.resultStageId && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onPlayStageById(job.resultStageId!)}
+                                    className="skin-accent-btn h-7 px-2.5 text-[11px] font-bold cursor-pointer"
+                                  >
+                                    立即演奏
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => onDismissBackgroundMusicJob(job.id)}
+                                  className="p-1 cursor-pointer opacity-70 hover:opacity-100"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                        <div className="text-[11px]" style={{ color: activeSkin.ui.textMuted }}>
+                          {job.error || job.stageNote}
+                        </div>
+                        {isRunning && job.isSlow && (
+                          <div className="flex items-center gap-1 text-[11px]" style={{ color: '#fbbf24' }}>
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            <span>后台模型未响应或耗时较长，可继续操作其他页面，或点击“提前结束”。</span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Visible & Editable User Music Preference Card (#3) */}
+              <div
+                className="skin-card p-3 space-y-2"
+                style={{ backgroundColor: activeSkin.ui.surfaceAltBg }}
+                data-testid="workshop-preference-card"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold" style={{ color: activeSkin.ui.textPrimary }}>
+                    <Heart className="w-3.5 h-3.5" style={{ color: activeSkin.ui.accentHex }} />
+                    <span>我的音乐偏好（同步保存于设置，可编辑）</span>
+                    {preferenceSyncing && (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-normal" style={{ color: activeSkin.ui.accentHex }}>
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        <span>AI 提炼中</span>
+                      </span>
+                    )}
+                  </div>
+                  <label className="inline-flex items-center gap-1.5 text-[11px] cursor-pointer" style={{ color: activeSkin.ui.textMuted }}>
+                    <input
+                      type="checkbox"
+                      checked={usePreferenceForMusic}
+                      onChange={(e) => setUsePreferenceForMusic(e.target.checked)}
+                    />
+                    <span>融入本次作曲提示词</span>
+                  </label>
+                </div>
+
+                <div className="flex gap-2">
+                  <textarea
+                    rows={2}
+                    data-testid="workshop-preference-input"
+                    value={prefDraft}
+                    onChange={(e) => setPrefDraft(e.target.value)}
+                    placeholder="暂无自动总结的音乐偏好，你也可手动输入（例如：喜欢 135BPM 日系电音与钢琴旋律，不喜欢沉重失真音色）..."
+                    className="skin-btn flex-1 p-2 text-xs outline-none resize-none"
+                    style={{
+                      backgroundColor: activeSkin.ui.surfaceBg,
+                      borderColor: activeSkin.ui.borderColor,
+                      color: activeSkin.ui.textPrimary,
+                    }}
+                  />
+                  <button
+                    type="button"
+                    data-testid="workshop-save-pref-btn"
+                    onClick={() => {
+                      onSaveUserMusicPreference({
+                        ...userMusicPreference,
+                        summary: prefDraft.trim(),
+                        autoInjectToPrompts: usePreferenceForMusic,
+                        updatedAt: Date.now(),
+                        lastUpdatedBy: 'manual',
+                      });
+                      setPrefSavedMsg('偏好已更新并同步至设置。');
+                    }}
+                    className="skin-btn px-3 text-xs font-bold cursor-pointer self-stretch"
+                    style={{
+                      backgroundColor: activeSkin.ui.surfaceBg,
+                      borderColor: activeSkin.ui.accentHex,
+                      color: activeSkin.ui.accentHex,
+                    }}
+                  >
+                    保存偏好
+                  </button>
+                </div>
+                {prefSavedMsg && (
+                  <div className="text-[11px]" style={{ color: activeSkin.ui.accentHex }}>
+                    {prefSavedMsg}
+                  </div>
+                )}
               </div>
 
               {/* 3 Creation Modes: Text / AI Audio Remix / Image-to-Music */}
@@ -1358,8 +1906,25 @@ export function AiWorkshopView({
                           )}
                           <span>AI 增强提示词 (3.1 Flash-Lite)</span>
                         </button>
+                        {enhancingPrompt && (
+                          <button
+                            type="button"
+                            onClick={() => enhanceAbortRef.current?.abort()}
+                            className="skin-btn h-8 px-2 text-xs font-bold cursor-pointer"
+                            style={{ borderColor: activeSkin.ui.dangerHex, color: activeSkin.ui.dangerHex }}
+                          >
+                            提前结束
+                          </button>
+                        )}
                       </div>
                     </div>
+
+                    {enhancingPrompt && enhanceSlowSec !== null && (
+                      <div className="text-[11px] flex items-center gap-1" style={{ color: '#fbbf24' }}>
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        <span>提示词增强已等待 {enhanceSlowSec}s，可点击“提前结束”。</span>
+                      </div>
+                    )}
 
                     <textarea
                       rows={4}
@@ -1379,9 +1944,9 @@ export function AiWorkshopView({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <button
                       type="button"
-                      disabled={generatingMusic || !musicPrompt.trim()}
+                      disabled={!musicPrompt.trim()}
                       onClick={() =>
-                        void runLyriaGeneration(musicPrompt, musicTitle, musicBpmHint, musicDuration, false)
+                        dispatchBackgroundMusic(musicPrompt, musicTitle, musicBpmHint, musicDuration, false)
                       }
                       className="skin-btn min-h-[46px] text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
                       style={{
@@ -1390,20 +1955,20 @@ export function AiWorkshopView({
                         color: activeSkin.ui.accentHex,
                       }}
                     >
-                      {generatingMusic ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-                      <span>生成并保存到曲库</span>
+                      <Sparkles className="w-4 h-4" />
+                      <span>后台生成并保存至曲库</span>
                     </button>
 
                     <button
                       type="button"
-                      disabled={generatingMusic || !musicPrompt.trim()}
+                      disabled={!musicPrompt.trim()}
                       onClick={() =>
-                        void runLyriaGeneration(musicPrompt, musicTitle, musicBpmHint, musicDuration, true)
+                        dispatchBackgroundMusic(musicPrompt, musicTitle, musicBpmHint, musicDuration, true)
                       }
                       className="skin-accent-btn min-h-[46px] text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
                     >
-                      {generatingMusic ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 fill-current" />}
-                      <span>生成并立即演奏</span>
+                      <Play className="w-4 h-4 fill-current" />
+                      <span>后台生成 · 完成后通知/演奏</span>
                     </button>
                   </div>
                 </>
@@ -1465,10 +2030,24 @@ export function AiWorkshopView({
                     }}
                   />
 
+                  {preparingRemix && remixSlowSec !== null && (
+                    <div className="flex items-center justify-between gap-2 text-xs" style={{ color: '#fbbf24' }}>
+                      <span>AI 听音分析已耗时 {remixSlowSec}s，响应较慢。</span>
+                      <button
+                        type="button"
+                        onClick={() => remixAbortRef.current?.abort()}
+                        className="skin-btn h-7 px-2 text-[11px] font-bold cursor-pointer"
+                        style={{ borderColor: activeSkin.ui.dangerHex, color: activeSkin.ui.dangerHex }}
+                      >
+                        提前结束
+                      </button>
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <button
                       type="button"
-                      disabled={generatingMusic || stages.length === 0}
+                      disabled={preparingRemix || stages.length === 0}
                       onClick={() => void handleRunAiAudioRemix(false)}
                       className="skin-btn min-h-[46px] text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
                       style={{
@@ -1477,18 +2056,18 @@ export function AiWorkshopView({
                         color: activeSkin.ui.accentHex,
                       }}
                     >
-                      {generatingMusic ? <Loader2 className="w-4 h-4 animate-spin" /> : <GitBranch className="w-4 h-4" />}
-                      <span>AI 听音再创作并入库</span>
+                      {preparingRemix ? <Loader2 className="w-4 h-4 animate-spin" /> : <GitBranch className="w-4 h-4" />}
+                      <span>AI 听音再创作（后台生成）</span>
                     </button>
 
                     <button
                       type="button"
-                      disabled={generatingMusic || stages.length === 0}
+                      disabled={preparingRemix || stages.length === 0}
                       onClick={() => void handleRunAiAudioRemix(true)}
                       className="skin-accent-btn min-h-[46px] text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
                     >
-                      {generatingMusic ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 fill-current" />}
-                      <span>AI 再创作并立即演奏</span>
+                      {preparingRemix ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 fill-current" />}
+                      <span>AI 再创作 · 完成后提示演奏</span>
                     </button>
                   </div>
                 </div>
@@ -1570,9 +2149,9 @@ export function AiWorkshopView({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <button
                       type="button"
-                      disabled={generatingMusic || uploadedImages.length === 0}
+                      disabled={uploadedImages.length === 0}
                       onClick={() =>
-                        void runLyriaGeneration(
+                        dispatchBackgroundMusic(
                           musicPrompt,
                           musicTitle || '图片灵感音律',
                           musicBpmHint,
@@ -1593,15 +2172,15 @@ export function AiWorkshopView({
                         color: activeSkin.ui.accentHex,
                       }}
                     >
-                      {generatingMusic ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-                      <span>基于图片生成并入库</span>
+                      <Sparkles className="w-4 h-4" />
+                      <span>基于图片后台生成并入库</span>
                     </button>
 
                     <button
                       type="button"
-                      disabled={generatingMusic || uploadedImages.length === 0}
+                      disabled={uploadedImages.length === 0}
                       onClick={() =>
-                        void runLyriaGeneration(
+                        dispatchBackgroundMusic(
                           musicPrompt,
                           musicTitle || '图片灵感音律',
                           musicBpmHint,
@@ -1617,8 +2196,8 @@ export function AiWorkshopView({
                       }
                       className="skin-accent-btn min-h-[46px] text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
                     >
-                      {generatingMusic ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 fill-current" />}
-                      <span>基于图片生成并演奏</span>
+                      <Play className="w-4 h-4 fill-current" />
+                      <span>基于图片生成 · 完成后演奏</span>
                     </button>
                   </div>
                 </div>

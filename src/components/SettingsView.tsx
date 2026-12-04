@@ -1,20 +1,20 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
-  Award,
+  Bug,
   CheckCircle2,
+  Copy,
   Download,
   ExternalLink,
-  Flame,
+  Heart,
+  Image as ImageIcon,
   KeyRound,
   Loader2,
   RefreshCw,
   ShieldCheck,
   Trash2,
-  Trophy,
 } from 'lucide-react';
-import { ACHIEVEMENT_CATALOG } from '../game/engagement';
 import type { GameSkinPack } from '../game/skinEngine';
-import type { AiStyleProviderPrefs, PlayerProgress } from '../game/types';
+import type { AiStyleProviderPrefs, UserMusicPreference } from '../game/types';
 import {
   checkAppUpdateFromGithub,
   clearAndroidApiKey,
@@ -25,16 +25,29 @@ import {
   type AndroidKeyStatus,
 } from '../utils/androidBridge';
 import {
+  clearErrorLogs,
+  formatErrorLogsAsJson,
+  formatErrorLogsAsText,
+  getErrorLogs,
+  subscribeErrorLogs,
+  type ErrorLogEntry,
+} from '../utils/errorLogger';
+import { exportTextFileCrossPlatform } from '../utils/storage';
+import {
   formatBytesCompact,
   GITHUB_RELEASES_URL,
   type UpdateCheckResult,
 } from '../utils/updateChecker';
 import { APP_VERSION } from '../version';
+import { AppIconBadge } from './TitleEmblem';
 
 interface SettingsViewProps {
   skin: GameSkinPack;
   aiProviderPrefs: AiStyleProviderPrefs;
   onChangeAiProviderPrefs: (next: AiStyleProviderPrefs) => void;
+  userMusicPreference: UserMusicPreference;
+  onSaveUserMusicPreference: (next: UserMusicPreference) => void;
+  preferenceSyncing?: boolean;
   sessionGeminiKey: string;
   onChangeSessionGeminiKey: (key: string) => void;
   sessionOpenAiKey: string;
@@ -45,10 +58,8 @@ interface SettingsViewProps {
   onChangeAndroidOpenAiStatus: (s: AndroidKeyStatus) => void;
   envGeminiConfigured: boolean;
   envGeminiName: string | null;
-  playerProgress: PlayerProgress;
   updateResult: UpdateCheckResult | null;
   onUpdateCheckResult: (res: UpdateCheckResult) => void;
-  onOpenScoreHistory: () => void;
 }
 
 const GEMINI_SKIN_MODELS = [
@@ -58,10 +69,18 @@ const GEMINI_SKIN_MODELS = [
   { id: 'gemini-4-neon', label: 'Gemini 4 Pro / Neon (精细美学)' },
 ];
 
+const GEMINI_IMAGE_MODELS = [
+  { id: 'gemini-nano-banana-2.1', label: 'Nano Banana 2.1 (推荐 · 高效艺术背景)' },
+  { id: 'gemini-3.1-flash-image', label: 'Gemini 3.1 Flash Image (轻量生图)' },
+] as const;
+
 export function SettingsView({
   skin,
   aiProviderPrefs,
   onChangeAiProviderPrefs,
+  userMusicPreference,
+  onSaveUserMusicPreference,
+  preferenceSyncing = false,
   sessionGeminiKey,
   onChangeSessionGeminiKey,
   sessionOpenAiKey,
@@ -72,16 +91,28 @@ export function SettingsView({
   onChangeAndroidOpenAiStatus,
   envGeminiConfigured,
   envGeminiName,
-  playerProgress,
   updateResult,
   onUpdateCheckResult,
-  onOpenScoreHistory,
 }: SettingsViewProps) {
   const [geminiDraft, setGeminiDraft] = useState(sessionGeminiKey);
   const [openaiDraft, setOpenaiDraft] = useState(sessionOpenAiKey);
   const [keyNotice, setKeyNotice] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [prefDraft, setPrefDraft] = useState(userMusicPreference.summary);
+  const [prefNotice, setPrefNotice] = useState<string | null>(null);
+  const [errorLogs, setErrorLogs] = useState<ErrorLogEntry[]>(() => getErrorLogs());
+  const [logNotice, setLogNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPrefDraft(userMusicPreference.summary);
+  }, [userMusicPreference.summary]);
+
+  useEffect(() => {
+    return subscribeErrorLogs(() => {
+      setErrorLogs(getErrorLogs());
+    });
+  }, []);
 
   const isAndroid = androidGeminiStatus.available;
 
@@ -315,6 +346,73 @@ export function SettingsView({
                 ))}
               </select>
             </div>
+
+            {/* Opt-in Image Generation Toggle for Style Backdrops (#9) */}
+            <div
+              className="mt-2 pt-2.5 border-t border-solid space-y-2"
+              style={{ borderColor: skin.ui.borderColor }}
+            >
+              <label className="flex items-center justify-between gap-2 cursor-pointer">
+                <div className="flex items-start gap-2 min-w-0">
+                  <ImageIcon className="w-4 h-4 shrink-0 mt-0.5" style={{ color: skin.ui.accentHex }} />
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold" style={{ color: skin.ui.textPrimary }}>
+                      启用 AI 生图模型生成动态背景图
+                    </div>
+                    <div className="text-[11px]" style={{ color: skin.ui.textMuted }}>
+                      默认关闭（仅程序化动态背景）。开启后，生成风格时将额外调用生图模型绘制壁纸并配合动态运镜。
+                    </div>
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  data-testid="toggle-image-gen-skins"
+                  checked={Boolean(aiProviderPrefs.enableImageGenForSkins)}
+                  onChange={(e) =>
+                    onChangeAiProviderPrefs({
+                      ...aiProviderPrefs,
+                      enableImageGenForSkins: e.target.checked,
+                    })
+                  }
+                  className="w-4 h-4 shrink-0 accent-current"
+                  style={{ color: skin.ui.accentHex }}
+                />
+              </label>
+
+              {aiProviderPrefs.enableImageGenForSkins && (
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="gemini-image-model"
+                    className="text-xs shrink-0"
+                    style={{ color: skin.ui.textMuted }}
+                  >
+                    背景生图模型：
+                  </label>
+                  <select
+                    id="gemini-image-model"
+                    value={aiProviderPrefs.geminiImageModel}
+                    onChange={(e) =>
+                      onChangeAiProviderPrefs({
+                        ...aiProviderPrefs,
+                        geminiImageModel: e.target.value as AiStyleProviderPrefs['geminiImageModel'],
+                      })
+                    }
+                    className="skin-btn flex-1 h-8 px-2 text-xs outline-none"
+                    style={{
+                      backgroundColor: skin.ui.surfaceBg,
+                      borderColor: skin.ui.borderColor,
+                      color: skin.ui.textPrimary,
+                    }}
+                  >
+                    {GEMINI_IMAGE_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
           </div>
 
           {/* OpenAI-Compatible External API Settings */}
@@ -413,20 +511,150 @@ export function SettingsView({
           )}
         </section>
 
-        {/* Section 2: In-App Version Update Checker (GitHub Releases Source) */}
+        {/* Section 2: Saved User Music Preference Profile (#3 & #10) */}
+        <section className="skin-panel p-4 space-y-3" data-testid="settings-user-preference-section">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Heart className="w-5 h-5" style={{ color: skin.ui.accentHex }} />
+              <div>
+                <h2
+                  className="font-display text-base font-extrabold"
+                  style={{ color: skin.ui.textPrimary }}
+                >
+                  我的 AI 音乐偏好档案
+                </h2>
+                <p className="text-[11px]" style={{ color: skin.ui.textMuted }}>
+                  点击曲库“喜欢 / 不喜欢”时异步提炼并保存于此，可直接编辑并自动加入 AI 作曲提示词
+                </p>
+              </div>
+            </div>
+            {preferenceSyncing && (
+              <span className="inline-flex items-center gap-1 text-[11px]" style={{ color: skin.ui.accentHex }}>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>模型更新中</span>
+              </span>
+            )}
+          </div>
+
+          <label className="flex items-center justify-between gap-2 text-xs cursor-pointer">
+            <span style={{ color: skin.ui.textPrimary }}>AI 生成音乐与增强提示词时自动融入个人偏好</span>
+            <input
+              type="checkbox"
+              data-testid="pref-autoinject-checkbox"
+              checked={userMusicPreference.autoInjectToPrompts}
+              onChange={(e) =>
+                onSaveUserMusicPreference({
+                  ...userMusicPreference,
+                  autoInjectToPrompts: e.target.checked,
+                  updatedAt: Date.now(),
+                  lastUpdatedBy: 'manual',
+                })
+              }
+              className="w-4 h-4 accent-current"
+              style={{ color: skin.ui.accentHex }}
+            />
+          </label>
+
+          <textarea
+            rows={3}
+            data-testid="settings-preference-textarea"
+            value={prefDraft}
+            onChange={(e) => setPrefDraft(e.target.value)}
+            placeholder="例如：偏好 128~148 BPM 钢琴电音、国风古筝摇滚或轻快 Synthwave；避免过于噪杂的重金属嘶吼。"
+            className="skin-btn w-full p-2.5 text-xs outline-none resize-y"
+            style={{
+              backgroundColor: skin.ui.surfaceAltBg,
+              borderColor: skin.ui.borderColor,
+              color: skin.ui.textPrimary,
+            }}
+          />
+
+          {(userMusicPreference.likedKeywords.length > 0 ||
+            userMusicPreference.dislikedKeywords.length > 0) && (
+            <div className="flex flex-wrap gap-1.5 text-[10.5px]">
+              {userMusicPreference.likedKeywords.map((kw) => (
+                <span
+                  key={`like-${kw}`}
+                  className="px-2 py-0.5 rounded-full border"
+                  style={{ borderColor: '#10b981', color: '#34d399' }}
+                >
+                  + {kw}
+                </span>
+              ))}
+              {userMusicPreference.dislikedKeywords.map((kw) => (
+                <span
+                  key={`dislike-${kw}`}
+                  className="px-2 py-0.5 rounded-full border"
+                  style={{ borderColor: '#f43f5e', color: '#fb7185' }}
+                >
+                  - {kw}
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-[11px]" style={{ color: skin.ui.textMuted }}>
+              {userMusicPreference.updatedAt > 0
+                ? `最近更新：${new Date(userMusicPreference.updatedAt).toLocaleString()} (${
+                    userMusicPreference.lastUpdatedBy === 'ai' ? 'AI 异步提炼' : '手动编辑'
+                  })`
+                : '尚未建立偏好记录'}
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setPrefDraft('');
+                  onSaveUserMusicPreference({
+                    summary: '',
+                    likedKeywords: [],
+                    dislikedKeywords: [],
+                    autoInjectToPrompts: userMusicPreference.autoInjectToPrompts,
+                    updatedAt: Date.now(),
+                    lastUpdatedBy: 'manual',
+                  });
+                  setPrefNotice('已清空音乐偏好档案。');
+                }}
+                className="skin-btn h-8 px-2.5 text-xs font-semibold cursor-pointer"
+                style={{
+                  backgroundColor: skin.ui.surfaceAltBg,
+                  borderColor: skin.ui.borderColor,
+                  color: skin.ui.dangerHex,
+                }}
+              >
+                清空
+              </button>
+              <button
+                type="button"
+                data-testid="save-settings-preference-btn"
+                onClick={() => {
+                  onSaveUserMusicPreference({
+                    ...userMusicPreference,
+                    summary: prefDraft.trim(),
+                    updatedAt: Date.now(),
+                    lastUpdatedBy: 'manual',
+                  });
+                  setPrefNotice('已保存音乐偏好至设置，将在下次 AI 作曲时自动应用。');
+                }}
+                className="skin-accent-btn h-8 px-3 text-xs font-bold cursor-pointer"
+              >
+                保存偏好
+              </button>
+            </div>
+          </div>
+          {prefNotice && (
+            <div className="text-xs font-medium" style={{ color: skin.ui.accentHex }}>
+              {prefNotice}
+            </div>
+          )}
+        </section>
+
+        {/* Section 3: In-App Version Update Checker (GitHub Releases Source) */}
         <section className="skin-panel p-4 space-y-3" data-testid="update-checker-section">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <img
-                src="/icon-192.png"
-                alt="音律黑块"
-                className="w-11 h-11 shrink-0 object-cover border-solid"
-                style={{
-                  borderRadius: `${Math.min(12, skin.ui.borderRadiusPx)}px`,
-                  borderWidth: `${skin.ui.borderWidthPx}px`,
-                  borderColor: skin.ui.accentHex,
-                }}
-              />
+              <AppIconBadge skin={skin} sizeClassName="w-11 h-11" />
               <div className="min-w-0">
                 <h2
                   className="font-display text-base font-extrabold"
@@ -538,74 +766,171 @@ export function SettingsView({
           )}
         </section>
 
-        {/* Section 3: Player Progress & 8 Achievements */}
-        <section className="skin-panel p-4 space-y-3">
-          <div className="flex items-center justify-between gap-2">
+        {/* Section 4: Built-in Error Logger & Diagnostic Export (#8) */}
+        <section className="skin-panel p-4 space-y-3" data-testid="error-logger-section">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Award className="w-5 h-5" style={{ color: skin.ui.accentHex }} />
+              <Bug className="w-5 h-5" style={{ color: skin.ui.accentHex }} />
               <div>
                 <h2
                   className="font-display text-base font-extrabold"
                   style={{ color: skin.ui.textPrimary }}
                 >
-                  节奏成就与生涯 ({playerProgress.unlockedAchievements.length}/{ACHIEVEMENT_CATALOG.length})
+                  内置报错日志与诊断导出 ({errorLogs.length})
                 </h2>
                 <p className="text-[11px]" style={{ color: skin.ui.textMuted }}>
-                  累计演奏 {playerProgress.totalPlays} 局 · 连续打卡 {playerProgress.dailyStreak} 天 · 狂热 FEVER {playerProgress.totalFeversTriggered} 次
+                  自动记录运行异常与接口报错（已自动脱敏 API 密钥），便于快速定位问题
                 </p>
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={onOpenScoreHistory}
-              className="skin-btn h-9 px-3 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-              style={{
-                backgroundColor: skin.ui.surfaceAltBg,
-                borderColor: skin.ui.borderColor,
-                color: skin.ui.textPrimary,
-              }}
-            >
-              <Trophy className="w-3.5 h-3.5" style={{ color: skin.ui.accentHex }} />
-              <span>历史战绩</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="copy-error-logs-btn"
+                onClick={async () => {
+                  const txt = formatErrorLogsAsText({
+                    platform: isAndroid ? 'android-native' : 'web',
+                    provider: aiProviderPrefs.provider,
+                  });
+                  try {
+                    await navigator.clipboard.writeText(txt);
+                    setLogNotice('已复制完整诊断日志到剪贴板。');
+                  } catch {
+                    setLogNotice('剪贴板不可用，请点击“导出 TXT”。');
+                  }
+                }}
+                className="skin-btn h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                style={{
+                  backgroundColor: skin.ui.surfaceAltBg,
+                  borderColor: skin.ui.borderColor,
+                  color: skin.ui.textPrimary,
+                }}
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>复制</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="export-error-logs-txt-btn"
+                onClick={() => {
+                  const txt = formatErrorLogsAsText({
+                    platform: isAndroid ? 'android-native' : 'web',
+                    provider: aiProviderPrefs.provider,
+                  });
+                  const method = exportTextFileCrossPlatform(
+                    `rhythmtile-logs-${Date.now()}.txt`,
+                    txt,
+                    'text/plain;charset=utf-8',
+                  );
+                  setLogNotice(method === 'native-share' ? '已调起系统分享导出 TXT 日志。' : '已下载 TXT 报错日志。');
+                }}
+                className="skin-btn h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                style={{
+                  backgroundColor: skin.ui.surfaceAltBg,
+                  borderColor: skin.ui.borderColor,
+                  color: skin.ui.accentHex,
+                }}
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>导出 TXT</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="export-error-logs-json-btn"
+                onClick={() => {
+                  const jsonStr = formatErrorLogsAsJson({
+                    platform: isAndroid ? 'android-native' : 'web',
+                    provider: aiProviderPrefs.provider,
+                  });
+                  const method = exportTextFileCrossPlatform(
+                    `rhythmtile-logs-${Date.now()}.json`,
+                    jsonStr,
+                    'application/json;charset=utf-8',
+                  );
+                  setLogNotice(method === 'native-share' ? '已调起系统分享导出 JSON 日志。' : '已下载 JSON 报错日志。');
+                }}
+                className="skin-btn h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                style={{
+                  backgroundColor: skin.ui.surfaceAltBg,
+                  borderColor: skin.ui.borderColor,
+                  color: skin.ui.textPrimary,
+                }}
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>JSON</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="clear-error-logs-btn"
+                onClick={() => {
+                  clearErrorLogs();
+                  setLogNotice('已清空本地报错日志。');
+                }}
+                className="skin-btn h-8 px-2 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                style={{
+                  backgroundColor: skin.ui.surfaceAltBg,
+                  borderColor: skin.ui.borderColor,
+                  color: skin.ui.dangerHex,
+                }}
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>清空</span>
+              </button>
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            {ACHIEVEMENT_CATALOG.map((ach) => {
-              const unlocked = playerProgress.unlockedAchievements.includes(ach.id);
-              return (
+          {logNotice && (
+            <div className="text-xs font-medium" style={{ color: skin.ui.accentHex }}>
+              {logNotice}
+            </div>
+          )}
+
+          {errorLogs.length === 0 ? (
+            <div
+              className="skin-card p-3 text-xs text-center"
+              style={{ backgroundColor: skin.ui.surfaceAltBg, color: skin.ui.textMuted }}
+            >
+              当前运行平稳，暂无报错记录。
+            </div>
+          ) : (
+            <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
+              {errorLogs.slice(0, 30).map((entry) => (
                 <div
-                  key={ach.id}
-                  className="skin-card p-2.5 flex items-start gap-2.5"
-                  style={{
-                    backgroundColor: skin.ui.surfaceAltBg,
-                    borderColor: unlocked ? skin.ui.accentHex : skin.ui.borderColor,
-                    opacity: unlocked ? 1 : 0.62,
-                  }}
+                  key={entry.id}
+                  className="skin-card p-2.5 text-[11px] space-y-1"
+                  style={{ backgroundColor: skin.ui.surfaceAltBg }}
                 >
-                  <div
-                    className="w-7 h-7 shrink-0 flex items-center justify-center"
-                    style={{
-                      borderRadius: `${Math.min(8, skin.ui.borderRadiusPx)}px`,
-                      backgroundColor: unlocked ? skin.ui.accentHex : 'rgba(148,163,184,0.16)',
-                      color: unlocked ? skin.ui.accentTextHex : skin.ui.textMuted,
-                    }}
-                  >
-                    {unlocked ? <CheckCircle2 className="w-4 h-4" /> : <Flame className="w-4 h-4" />}
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className="font-mono-num font-bold"
+                      style={{ color: entry.level === 'error' ? '#f87171' : '#fbbf24' }}
+                    >
+                      [{entry.level.toUpperCase()}] {entry.source}
+                      {entry.code ? ` (${entry.code})` : ''}
+                    </span>
+                    <span className="font-mono-num text-[10px]" style={{ color: skin.ui.textMuted }}>
+                      {new Date(entry.timestamp).toLocaleTimeString()}
+                    </span>
                   </div>
-                  <div className="min-w-0">
-                    <div className="text-xs font-bold" style={{ color: skin.ui.textPrimary }}>
-                      {ach.title}
-                    </div>
-                    <div className="text-[11px]" style={{ color: skin.ui.textMuted }}>
-                      {ach.description}
-                    </div>
+                  <div className="break-words" style={{ color: skin.ui.textPrimary }}>
+                    {entry.message}
                   </div>
+                  {entry.detail && (
+                    <pre
+                      className="text-[10px] font-mono-num whitespace-pre-wrap break-all opacity-75 max-h-20 overflow-y-auto"
+                      style={{ color: skin.ui.textMuted }}
+                    >
+                      {entry.detail}
+                    </pre>
+                  )}
                 </div>
-              );
-            })}
-          </div>
+              ))}
+            </div>
+          )}
         </section>
       </div>
     </div>

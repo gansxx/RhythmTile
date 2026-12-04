@@ -8,6 +8,7 @@ import type {
   PlayerProgress,
   ScoreRecord,
   StageConfig,
+  UserMusicPreference,
 } from '../game/types';
 
 const STAGE_BEST_KEY = 'rhythm_tiles_best_scores_v1';
@@ -18,13 +19,22 @@ const TRACK_META_OVERRIDES_KEY = 'rhythm_tiles_track_meta_overrides_v1';
 const CUSTOM_SKINS_KEY = 'rhythm_tiles_custom_skins_v1';
 const ACTIVE_SKIN_ID_KEY = 'rhythm_tiles_active_skin_id_v1';
 const AI_PROVIDER_PREFS_KEY = 'rhythm_tiles_ai_provider_prefs_v1';
+const USER_MUSIC_PREF_KEY = 'rhythm_tiles_user_music_pref_v1';
 const PLAYER_PROGRESS_KEY = 'rhythm_tiles_player_progress_v1';
 const ROGUE_BEST_DEPTH_KEY = 'rhythm_tiles_rogue_best_depth_v1';
 const MAX_SCORE_RECORDS = 120;
 
 const DB_NAME = 'rhythm_tiles_offline_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const TRACKS_STORE = 'custom_tracks';
+const SKIN_BACKDROPS_STORE = 'skin_backdrops';
+
+export interface PersistedSkinBackdrop {
+  id: string;
+  dataUrl: string;
+  mimeType: string;
+  createdAt: number;
+}
 
 export interface PersistedCustomTrack {
   id: string;
@@ -37,6 +47,7 @@ export interface PersistedCustomTrack {
 export interface TrackMetaOverride {
   title?: string;
   favorite?: boolean;
+  feedback?: 'like' | 'dislike' | null;
   folderIds?: string[];
   defaultSkinId?: string | null;
   category?: MusicCategoryId;
@@ -203,7 +214,25 @@ export function saveCustomSkins(skins: GameSkinPack[]): void {
   const storage = safeLocalStorage();
   if (!storage) return;
   try {
-    storage.setItem(CUSTOM_SKINS_KEY, JSON.stringify(skins.slice(0, 24)));
+    // Strip large inline data-URI backdrops when an IndexedDB backdropImageAssetId exists
+    // so localStorage never overflows the ~5MB quota.
+    const compactSkins = skins.slice(0, 24).map((skin) => {
+      if (
+        skin.ui.backdropImageAssetId &&
+        typeof skin.ui.backdropUrl === 'string' &&
+        skin.ui.backdropUrl.startsWith('data:image/')
+      ) {
+        return {
+          ...skin,
+          ui: {
+            ...skin.ui,
+            backdropUrl: undefined,
+          },
+        };
+      }
+      return skin;
+    });
+    storage.setItem(CUSTOM_SKINS_KEY, JSON.stringify(compactSkins));
   } catch {
     // Ignore quota errors
   }
@@ -237,6 +266,8 @@ export const DEFAULT_AI_PROVIDER_PREFS: AiStyleProviderPrefs = {
   geminiModel: 'gemini-4-hydrogen',
   openaiBaseUrl: 'https://api.openai.com/v1',
   openaiModel: 'gpt-4o-mini',
+  enableImageGenForSkins: false,
+  geminiImageModel: 'gemini-nano-banana-2.1',
 };
 
 const VALID_GEMINI_SKIN_MODELS = new Set([
@@ -244,6 +275,11 @@ const VALID_GEMINI_SKIN_MODELS = new Set([
   'gemini-3.1-flash-lite',
   'gemini-3.5-flash-lite',
   'gemini-4-neon',
+]);
+
+const VALID_GEMINI_IMAGE_MODELS = new Set([
+  'gemini-nano-banana-2.1',
+  'gemini-3.1-flash-image',
 ]);
 
 export function loadAiProviderPrefs(): AiStyleProviderPrefs {
@@ -254,6 +290,8 @@ export function loadAiProviderPrefs(): AiStyleProviderPrefs {
     if (!raw) return { ...DEFAULT_AI_PROVIDER_PREFS };
     const parsed = JSON.parse(raw) as Partial<AiStyleProviderPrefs>;
     const savedModel = typeof parsed.geminiModel === 'string' ? parsed.geminiModel.trim() : '';
+    const savedImgModel =
+      typeof parsed.geminiImageModel === 'string' ? parsed.geminiImageModel.trim() : '';
     return {
       provider: parsed.provider === 'openai' ? 'openai' : 'gemini',
       geminiModel: VALID_GEMINI_SKIN_MODELS.has(savedModel)
@@ -267,6 +305,10 @@ export function loadAiProviderPrefs(): AiStyleProviderPrefs {
         typeof parsed.openaiModel === 'string' && parsed.openaiModel.trim()
           ? parsed.openaiModel.trim()
           : DEFAULT_AI_PROVIDER_PREFS.openaiModel,
+      enableImageGenForSkins: Boolean(parsed.enableImageGenForSkins ?? false),
+      geminiImageModel: VALID_GEMINI_IMAGE_MODELS.has(savedImgModel)
+        ? (savedImgModel as AiStyleProviderPrefs['geminiImageModel'])
+        : DEFAULT_AI_PROVIDER_PREFS.geminiImageModel,
     };
   } catch {
     return { ...DEFAULT_AI_PROVIDER_PREFS };
@@ -285,11 +327,75 @@ export function saveAiProviderPrefs(prefs: AiStyleProviderPrefs): void {
         geminiModel: prefs.geminiModel,
         openaiBaseUrl: prefs.openaiBaseUrl,
         openaiModel: prefs.openaiModel,
+        enableImageGenForSkins: Boolean(prefs.enableImageGenForSkins),
+        geminiImageModel: VALID_GEMINI_IMAGE_MODELS.has(prefs.geminiImageModel)
+          ? prefs.geminiImageModel
+          : DEFAULT_AI_PROVIDER_PREFS.geminiImageModel,
       }),
     );
   } catch {
     // Ignore quota errors
   }
+}
+
+// --- Visible & Editable AI User Music Preference Profile ---
+
+export const DEFAULT_USER_MUSIC_PREFERENCE: UserMusicPreference = {
+  summary: '',
+  likedKeywords: [],
+  dislikedKeywords: [],
+  autoInjectToPrompts: true,
+  updatedAt: 0,
+  lastUpdatedBy: 'manual',
+};
+
+export function loadUserMusicPreference(): UserMusicPreference {
+  const storage = safeLocalStorage();
+  if (!storage) return { ...DEFAULT_USER_MUSIC_PREFERENCE };
+  try {
+    const raw = storage.getItem(USER_MUSIC_PREF_KEY);
+    if (!raw) return { ...DEFAULT_USER_MUSIC_PREFERENCE };
+    const parsed = JSON.parse(raw) as Partial<UserMusicPreference>;
+    return {
+      summary: typeof parsed.summary === 'string' ? parsed.summary.slice(0, 600) : '',
+      likedKeywords: Array.isArray(parsed.likedKeywords)
+        ? parsed.likedKeywords
+            .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+            .slice(0, 16)
+        : [],
+      dislikedKeywords: Array.isArray(parsed.dislikedKeywords)
+        ? parsed.dislikedKeywords
+            .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+            .slice(0, 16)
+        : [],
+      autoInjectToPrompts:
+        typeof parsed.autoInjectToPrompts === 'boolean' ? parsed.autoInjectToPrompts : true,
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
+      lastUpdatedBy: parsed.lastUpdatedBy === 'ai' ? 'ai' : 'manual',
+    };
+  } catch {
+    return { ...DEFAULT_USER_MUSIC_PREFERENCE };
+  }
+}
+
+export function saveUserMusicPreference(pref: UserMusicPreference): UserMusicPreference {
+  const normalized: UserMusicPreference = {
+    summary: pref.summary.trim().slice(0, 600),
+    likedKeywords: pref.likedKeywords.map((k) => k.trim()).filter(Boolean).slice(0, 16),
+    dislikedKeywords: pref.dislikedKeywords.map((k) => k.trim()).filter(Boolean).slice(0, 16),
+    autoInjectToPrompts: Boolean(pref.autoInjectToPrompts),
+    updatedAt: pref.updatedAt || Date.now(),
+    lastUpdatedBy: pref.lastUpdatedBy === 'ai' ? 'ai' : 'manual',
+  };
+  const storage = safeLocalStorage();
+  if (storage) {
+    try {
+      storage.setItem(USER_MUSIC_PREF_KEY, JSON.stringify(normalized));
+    } catch {
+      // Ignore quota errors
+    }
+  }
+  return normalized;
 }
 
 // --- Player Engagement Progress ---
@@ -369,6 +475,9 @@ function openTracksDb(): Promise<IDBDatabase | null> {
         const db = req.result;
         if (!db.objectStoreNames.contains(TRACKS_STORE)) {
           db.createObjectStore(TRACKS_STORE, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(SKIN_BACKDROPS_STORE)) {
+          db.createObjectStore(SKIN_BACKDROPS_STORE, { keyPath: 'id' });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -538,4 +647,107 @@ export function triggerFileDownload(blob: Blob, filename: string): void {
   a.click();
   document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+export async function saveSkinBackdropImage(
+  id: string,
+  dataUrl: string,
+  mimeType: string,
+): Promise<boolean> {
+  const db = await openTracksDb();
+  if (!db) return false;
+  const record: PersistedSkinBackdrop = {
+    id,
+    dataUrl,
+    mimeType,
+    createdAt: Date.now(),
+  };
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(SKIN_BACKDROPS_STORE, 'readwrite');
+      tx.objectStore(SKIN_BACKDROPS_STORE).put(record);
+      tx.oncomplete = () => {
+        db.close();
+        resolve(true);
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve(false);
+      };
+    } catch {
+      db.close();
+      resolve(false);
+    }
+  });
+}
+
+export async function loadAllSkinBackdropImages(): Promise<Record<string, PersistedSkinBackdrop>> {
+  const db = await openTracksDb();
+  if (!db) return {};
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(SKIN_BACKDROPS_STORE, 'readonly');
+      const req = tx.objectStore(SKIN_BACKDROPS_STORE).getAll();
+      req.onsuccess = () => {
+        const rows = (req.result as PersistedSkinBackdrop[]) || [];
+        const map: Record<string, PersistedSkinBackdrop> = {};
+        for (const r of rows) {
+          if (r?.id && r?.dataUrl) map[r.id] = r;
+        }
+        db.close();
+        resolve(map);
+      };
+      req.onerror = () => {
+        db.close();
+        resolve({});
+      };
+    } catch {
+      db.close();
+      resolve({});
+    }
+  });
+}
+
+export async function deleteSkinBackdropImage(id: string): Promise<void> {
+  const db = await openTracksDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(SKIN_BACKDROPS_STORE, 'readwrite');
+      tx.objectStore(SKIN_BACKDROPS_STORE).delete(id);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
+
+export function exportTextFileCrossPlatform(
+  filename: string,
+  content: string,
+  mimeType = 'text/plain;charset=utf-8',
+): 'native-share' | 'download' {
+  const win = typeof window !== 'undefined'
+    ? (window as unknown as {
+        RhythmAndroidBridge?: {
+          isNativeAndroid?: () => boolean;
+          shareTextExport?: (fn: string, body: string) => boolean;
+        };
+      })
+    : undefined;
+  const bridge = win?.RhythmAndroidBridge;
+  if (bridge?.isNativeAndroid?.() && typeof bridge.shareTextExport === 'function') {
+    const ok = bridge.shareTextExport(filename, content);
+    if (ok) return 'native-share';
+  }
+  triggerFileDownload(new Blob([content], { type: mimeType }), filename);
+  return 'download';
 }

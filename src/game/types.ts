@@ -181,6 +181,32 @@ export interface AiStyleProviderPrefs {
   geminiModel: string;
   openaiBaseUrl: string;
   openaiModel: string;
+  enableImageGenForSkins: boolean;
+  geminiImageModel: 'gemini-nano-banana-2.1' | 'gemini-3.1-flash-image';
+}
+
+export interface UserMusicPreference {
+  summary: string;
+  likedKeywords: string[];
+  dislikedKeywords: string[];
+  autoInjectToPrompts: boolean;
+  updatedAt: number;
+  lastUpdatedBy?: 'ai' | 'manual';
+}
+
+export interface BackgroundMusicJob {
+  id: string;
+  status: 'generating' | 'decoding' | 'skinning' | 'done' | 'error' | 'cancelled';
+  title: string;
+  prompt: string;
+  startedAt: number;
+  elapsedSec: number;
+  isSlow: boolean;
+  stageNote: string;
+  error?: string;
+  resultStageId?: string;
+  resultStageTitle?: string;
+  syncSkin?: boolean;
 }
 
 export interface StageConfig {
@@ -206,6 +232,7 @@ export interface StageConfig {
   persistedOffline?: boolean;
   // Library management & classification fields
   favorite?: boolean;
+  feedback?: 'like' | 'dislike' | null;
   category?: MusicCategoryId;
   categoryConfidence?: number;
   categoryMethod?: 'gemini-decision-1' | 'acoustic-lite' | 'manual';

@@ -9,6 +9,7 @@ import {
   isTrustedGithubReleaseUrl,
   type UpdateCheckResult,
 } from './updateChecker';
+import { logAppError, logAppWarn } from './errorLogger';
 import { APP_VERSION } from '../version';
 
 export interface AndroidKeyStatus {
@@ -32,9 +33,12 @@ interface NativeLyriaBridge {
   getOpenAiKeyStatus?: () => string;
   saveOpenAiApiKey?: (rawKey: string) => string;
   clearOpenAiApiKey?: () => string;
+  cancelRequest?: (requestId: string) => void;
   generateLyriaMusic?: (requestId: string, requestJson: string) => void;
   classifyMusic?: (requestId: string, requestJson: string) => void;
   generateAiSkin?: (requestId: string, requestJson: string) => void;
+  generateBackdropImage?: (requestId: string, requestJson: string) => void;
+  updateUserPreference?: (requestId: string, requestJson: string) => void;
   enhanceMusicPrompt?: (requestId: string, requestJson: string) => void;
   buildRemixBlueprint?: (requestId: string, requestJson: string) => void;
   generateRogueIdea?: (requestId: string, requestJson: string) => void;
@@ -43,6 +47,30 @@ interface NativeLyriaBridge {
   stopRealtimeMusic?: () => void;
   checkGithubUpdates?: (requestId: string) => void;
   openTrustedUrl?: (url: string) => boolean;
+  shareTextExport?: (filename: string, content: string) => boolean;
+}
+
+export class AiRequestCancelledError extends Error {
+  public readonly code = 'ABORTED';
+  constructor(message = '已提前结束请求。') {
+    super(message);
+    this.name = 'AiRequestCancelledError';
+  }
+}
+
+export function isAbortError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof AiRequestCancelledError) return true;
+  if (err instanceof Error) {
+    return err.name === 'AbortError' || (err as { code?: string }).code === 'ABORTED';
+  }
+  return false;
+}
+
+export interface AiRequestControlOptions {
+  signal?: AbortSignal;
+  slowThresholdMs?: number;
+  onSlowResponse?: (elapsedSec: number) => void;
 }
 
 interface NativeCallbackPayload {
@@ -74,6 +102,10 @@ interface NativeCallbackPayload {
   prompt?: string;
   bpmHint?: number;
   styleTag?: string;
+  imageBase64?: string;
+  summary?: string;
+  likedKeywords?: string[];
+  dislikedKeywords?: string[];
 }
 
 export interface LyriaImageInput {
@@ -144,6 +176,8 @@ export interface GenerateSkinRequest {
   openaiApiKey?: string;
   audioBase64?: string;
   audioMimeType?: string;
+  baseSkin?: GameSkinPack;
+  referenceImages?: LyriaImageInput[];
   musicMeta?: {
     title?: string;
     bpm?: number;
@@ -165,11 +199,51 @@ export interface GenerateSkinResponse {
   model: string;
 }
 
+export interface GenerateBackdropImageRequest {
+  prompt: string;
+  skinName?: string;
+  styleTag?: string;
+  palette?: string[];
+  model?: 'gemini-nano-banana-2.1' | 'gemini-3.1-flash-image';
+  referenceImages?: LyriaImageInput[];
+  userApiKey?: string;
+}
+
+export interface GenerateBackdropImageResponse {
+  dataUrl: string;
+  mimeType: string;
+  model: string;
+}
+
+export interface UpdatePreferenceRequest {
+  currentPreference: {
+    summary: string;
+    likedKeywords: string[];
+    dislikedKeywords: string[];
+  };
+  trackTitle: string;
+  trackPrompt?: string;
+  trackCategory?: string;
+  trackBpm?: number;
+  feedback: 'like' | 'dislike';
+  likedTracksSample?: string[];
+  dislikedTracksSample?: string[];
+  userApiKey?: string;
+}
+
+export interface UpdatePreferenceResponse {
+  summary: string;
+  likedKeywords: string[];
+  dislikedKeywords: string[];
+  model: string;
+}
+
 export interface EnhancePromptRequest {
   prompt: string;
   durationSec: number;
   bpmHint?: number;
   withLyrics?: boolean;
+  userPreference?: string;
   userApiKey?: string;
 }
 
@@ -254,6 +328,8 @@ const pendingNativeRequests = new Map<
     resolve: (payload: NativeCallbackPayload) => void;
     reject: (err: Error) => void;
     timer: ReturnType<typeof setTimeout>;
+    slowTimer?: ReturnType<typeof setInterval>;
+    cleanupAbort?: () => void;
   }
 >();
 
@@ -461,6 +537,8 @@ function ensureNativeCallbacksRegistered(win: BridgeWindow): void {
     if (!entry) return;
     pendingNativeRequests.delete(requestId);
     clearTimeout(entry.timer);
+    if (entry.slowTimer) clearInterval(entry.slowTimer);
+    entry.cleanupAbort?.();
     try {
       const parsed = JSON.parse(payloadJson) as NativeCallbackPayload;
       entry.resolve(parsed);
@@ -482,34 +560,127 @@ function invokeNativeAsync(
   invoker: (requestId: string) => void,
   timeoutMs: number,
   timeoutMsg: string,
+  control?: AiRequestControlOptions,
 ): Promise<NativeCallbackPayload> {
+  if (control?.signal?.aborted) {
+    return Promise.reject(new AiRequestCancelledError());
+  }
   const win = getBridgeWindow();
   if (!win) {
     return Promise.reject(new Error('未检测到运行窗口。'));
   }
   ensureNativeCallbacksRegistered(win);
   const requestId = `${prefix}_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
+  const startedAt = Date.now();
+  const slowMs = control?.slowThresholdMs ?? 10_000;
 
   return new Promise<NativeCallbackPayload>((resolve, reject) => {
+    let slowNotified = false;
+    const slowTimer = control?.onSlowResponse
+      ? setInterval(() => {
+          const elapsedMs = Date.now() - startedAt;
+          if (elapsedMs >= slowMs) {
+            slowNotified = true;
+            control.onSlowResponse?.(Math.floor(elapsedMs / 1000));
+          } else if (slowNotified) {
+            control.onSlowResponse?.(Math.floor(elapsedMs / 1000));
+          }
+        }, 1000)
+      : undefined;
+
+    const cleanupTimers = () => {
+      clearTimeout(timer);
+      if (slowTimer) clearInterval(slowTimer);
+      pendingNativeRequests.get(requestId)?.cleanupAbort?.();
+    };
+
     const timer = setTimeout(() => {
       pendingNativeRequests.delete(requestId);
-      reject(new Error(timeoutMsg));
+      cleanupTimers();
+      const err = new Error(timeoutMsg);
+      logAppError(`native.${prefix}`, err, { code: 'TIMEOUT' });
+      reject(err);
     }, timeoutMs);
 
-    pendingNativeRequests.set(requestId, { resolve, reject, timer });
+    const onAbort = () => {
+      if (!pendingNativeRequests.has(requestId)) return;
+      pendingNativeRequests.delete(requestId);
+      cleanupTimers();
+      try {
+        getNativeBridge()?.cancelRequest?.(requestId);
+      } catch {
+        // Ignore cancel failures
+      }
+      logAppWarn(`native.${prefix}`, '用户提前结束请求', { code: 'ABORTED' });
+      reject(new AiRequestCancelledError());
+    };
+
+    let cleanupAbort: (() => void) | undefined;
+    if (control?.signal) {
+      control.signal.addEventListener('abort', onAbort, { once: true });
+      cleanupAbort = () => control.signal?.removeEventListener('abort', onAbort);
+    }
+
+    pendingNativeRequests.set(requestId, {
+      resolve,
+      reject,
+      timer,
+      slowTimer,
+      cleanupAbort,
+    });
 
     try {
       invoker(requestId);
     } catch (err) {
       pendingNativeRequests.delete(requestId);
-      clearTimeout(timer);
-      reject(err instanceof Error ? err : new Error('调用 Android 原生接口失败。'));
+      cleanupTimers();
+      const normalized = err instanceof Error ? err : new Error('调用 Android 原生接口失败。');
+      logAppError(`native.${prefix}`, normalized);
+      reject(normalized);
     }
   });
 }
 
+async function fetchWithControl(
+  source: string,
+  url: string,
+  init: RequestInit,
+  control?: AiRequestControlOptions,
+): Promise<Response> {
+  if (control?.signal?.aborted) {
+    throw new AiRequestCancelledError();
+  }
+  const startedAt = Date.now();
+  const slowMs = control?.slowThresholdMs ?? 10_000;
+  const slowTimer = control?.onSlowResponse
+    ? setInterval(() => {
+        const elapsedMs = Date.now() - startedAt;
+        if (elapsedMs >= slowMs) {
+          control.onSlowResponse?.(Math.floor(elapsedMs / 1000));
+        }
+      }, 1000)
+    : undefined;
+
+  try {
+    return await fetch(url, {
+      ...init,
+      signal: control?.signal ?? init.signal,
+    });
+  } catch (err) {
+    if (isAbortError(err)) {
+      logAppWarn(source, '用户提前结束请求', { code: 'ABORTED' });
+      throw new AiRequestCancelledError();
+    }
+    logAppError(source, err, { code: 'NETWORK_ERROR' });
+    throw err;
+  } finally {
+    if (slowTimer) clearInterval(slowTimer);
+  }
+}
+
 export async function requestLyriaMusic(
   req: LyriaGenerationRequest,
+  control?: AiRequestControlOptions,
 ): Promise<LyriaGenerationResponse> {
   const nativeBridge = getNativeBridge();
 
@@ -532,13 +703,17 @@ export async function requestLyriaMusic(
         ),
       260_000,
       'Google Lyria 生成超时，请尝试更换提示词或稍后重试。',
+      control,
     );
 
     if (!nativeResp.ok || !nativeResp.audioUrl) {
-      throw new Error(nativeResp.error || 'Android 端 Google Lyria 音乐生成失败。');
+      if (nativeResp.code === 'ABORTED') throw new AiRequestCancelledError(nativeResp.error);
+      const err = new Error(nativeResp.error || 'Android 端 Google Lyria 音乐生成失败。');
+      logAppError('lyria.native', err, { code: nativeResp.code });
+      throw err;
     }
 
-    const audioResp = await fetch(nativeResp.audioUrl);
+    const audioResp = await fetch(nativeResp.audioUrl, { signal: control?.signal });
     if (!audioResp.ok) {
       throw new Error(`读取 Android 原生音频缓存失败 (${audioResp.status})，请重新生成。`);
     }
@@ -563,18 +738,23 @@ export async function requestLyriaMusic(
   const ephemeralKey = req.userApiKey?.trim() ?? '';
   if (ephemeralKey) headers['x-user-gemini-key'] = ephemeralKey;
 
-  const resp = await fetch('/api/lyria/generate', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      prompt: req.prompt,
-      model: req.model,
-      bpmHint: req.bpmHint,
-      durationSec: req.durationSec,
-      titleHint: req.titleHint,
-      images: req.images,
-    }),
-  });
+  const resp = await fetchWithControl(
+    'lyria.web',
+    '/api/lyria/generate',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        prompt: req.prompt,
+        model: req.model,
+        bpmHint: req.bpmHint,
+        durationSec: req.durationSec,
+        titleHint: req.titleHint,
+        images: req.images,
+      }),
+    },
+    control,
+  );
 
   const parsed = await parseJsonResponseSafely<{
     audioDataUrl?: string;
@@ -694,6 +874,7 @@ export async function classifyMusicWithDecisionModel(
 
 export async function generateAiSkinPack(
   req: GenerateSkinRequest,
+  control?: AiRequestControlOptions,
 ): Promise<GenerateSkinResponse> {
   const nativeBridge = getNativeBridge();
   if (nativeBridge && typeof nativeBridge.generateAiSkin === 'function') {
@@ -712,19 +893,25 @@ export async function generateAiSkinPack(
             openaiKeyOverride: req.openaiApiKey?.trim() ?? '',
             audioBase64: req.audioBase64 ?? '',
             audioMimeType: req.audioMimeType ?? 'audio/wav',
+            baseSkin: req.baseSkin,
+            referenceImages: req.referenceImages ?? [],
             musicMeta: req.musicMeta,
             energySections: req.energySections,
           }),
         ),
-      65_000,
+      70_000,
       'AI 动态皮肤生成超时，请重试。',
+      control,
     );
     if (!resp.ok || !resp.skinJson) {
-      throw new Error(resp.error || 'Android 原生皮肤生成失败。');
+      if (resp.code === 'ABORTED') throw new AiRequestCancelledError(resp.error);
+      const err = new Error(resp.error || 'Android 原生皮肤生成失败。');
+      logAppError('skin.native', err, { code: resp.code });
+      throw err;
     }
     const rawSkin = JSON.parse(resp.skinJson) as Record<string, unknown>;
     const skin = sanitizeGameSkinPack(rawSkin, {
-      id: `skin-${req.provider}-${Date.now()}`,
+      id: req.baseSkin?.id || `skin-${req.provider}-${Date.now()}`,
       author: req.provider,
     });
     return {
@@ -738,21 +925,28 @@ export async function generateAiSkinPack(
   if (req.geminiApiKey?.trim()) headers['x-user-gemini-key'] = req.geminiApiKey.trim();
   if (req.openaiApiKey?.trim()) headers['x-openai-api-key'] = req.openaiApiKey.trim();
 
-  const resp = await fetch('/api/ai/generate-skin', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      prompt: req.prompt,
-      provider: req.provider,
-      geminiModel: req.geminiModel,
-      openaiBaseUrl: req.openaiBaseUrl,
-      openaiModel: req.openaiModel,
-      audioBase64: req.audioBase64,
-      audioMimeType: req.audioMimeType,
-      musicMeta: req.musicMeta,
-      energySections: req.energySections,
-    }),
-  });
+  const resp = await fetchWithControl(
+    'skin.web',
+    '/api/ai/generate-skin',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        prompt: req.prompt,
+        provider: req.provider,
+        geminiModel: req.geminiModel,
+        openaiBaseUrl: req.openaiBaseUrl,
+        openaiModel: req.openaiModel,
+        audioBase64: req.audioBase64,
+        audioMimeType: req.audioMimeType,
+        baseSkin: req.baseSkin,
+        referenceImages: req.referenceImages,
+        musicMeta: req.musicMeta,
+        energySections: req.energySections,
+      }),
+    },
+    control,
+  );
 
   const parsed = await parseJsonResponseSafely<{
     skin?: GameSkinPack;
@@ -762,10 +956,14 @@ export async function generateAiSkinPack(
   }>(resp);
 
   if (!parsed.ok) {
-    throw new Error(`AI 皮肤生成接口返回异常（HTTP ${resp.status}）。`);
+    const err = new Error(`AI 皮肤生成接口返回异常（HTTP ${resp.status}）。`);
+    logAppError('skin.web', err, { code: parsed.reason });
+    throw err;
   }
   if (!resp.ok || !parsed.data.skin) {
-    throw new Error(parsed.data.error || `AI 皮肤生成失败 (${resp.status})`);
+    const err = new Error(parsed.data.error || `AI 皮肤生成失败 (${resp.status})`);
+    logAppError('skin.web', err, { code: `HTTP_${resp.status}` });
+    throw err;
   }
 
   return {
@@ -775,8 +973,165 @@ export async function generateAiSkinPack(
   };
 }
 
+export async function generateSkinBackdropImage(
+  req: GenerateBackdropImageRequest,
+  control?: AiRequestControlOptions,
+): Promise<GenerateBackdropImageResponse> {
+  const nativeBridge = getNativeBridge();
+  if (nativeBridge && typeof nativeBridge.generateBackdropImage === 'function') {
+    const resp = await invokeNativeAsync(
+      'imgbg',
+      (requestId) =>
+        nativeBridge.generateBackdropImage!(
+          requestId,
+          JSON.stringify({
+            prompt: req.prompt,
+            skinName: req.skinName ?? '',
+            styleTag: req.styleTag ?? '',
+            palette: req.palette ?? [],
+            model: req.model ?? 'gemini-nano-banana-2.1',
+            referenceImages: req.referenceImages ?? [],
+            apiKeyOverride: req.userApiKey?.trim() ?? '',
+          }),
+        ),
+      80_000,
+      'AI 背景图像生成超时，请重试。',
+      control,
+    );
+    if (!resp.ok || !resp.imageBase64) {
+      if (resp.code === 'ABORTED') throw new AiRequestCancelledError(resp.error);
+      const err = new Error(resp.error || 'Android 原生背景生图失败。');
+      logAppError('imageBackdrop.native', err, { code: resp.code });
+      throw err;
+    }
+    const mime = resp.mimeType || 'image/png';
+    return {
+      dataUrl: `data:${mime};base64,${resp.imageBase64}`,
+      mimeType: mime,
+      model: resp.model || req.model || 'gemini-nano-banana-2.1',
+    };
+  }
+
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (req.userApiKey?.trim()) headers['x-user-gemini-key'] = req.userApiKey.trim();
+
+  const resp = await fetchWithControl(
+    'imageBackdrop.web',
+    '/api/ai/generate-backdrop-image',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        prompt: req.prompt,
+        skinName: req.skinName,
+        styleTag: req.styleTag,
+        palette: req.palette,
+        model: req.model,
+        referenceImages: req.referenceImages,
+      }),
+    },
+    control,
+  );
+  const parsed = await parseJsonResponseSafely<{
+    imageBase64?: string;
+    mimeType?: string;
+    model?: string;
+    error?: string;
+  }>(resp);
+  if (!parsed.ok) {
+    const err = new Error(`背景生图接口返回异常（HTTP ${resp.status}）。`);
+    logAppError('imageBackdrop.web', err, { code: parsed.reason });
+    throw err;
+  }
+  if (!resp.ok || !parsed.data.imageBase64) {
+    const err = new Error(parsed.data.error || `AI 背景生图失败 (${resp.status})`);
+    logAppError('imageBackdrop.web', err, { code: `HTTP_${resp.status}` });
+    throw err;
+  }
+  const mime = parsed.data.mimeType || 'image/png';
+  return {
+    dataUrl: `data:${mime};base64,${parsed.data.imageBase64}`,
+    mimeType: mime,
+    model: parsed.data.model || req.model || 'gemini-nano-banana-2.1',
+  };
+}
+
+export async function updateUserMusicPreference(
+  req: UpdatePreferenceRequest,
+  control?: AiRequestControlOptions,
+): Promise<UpdatePreferenceResponse> {
+  const nativeBridge = getNativeBridge();
+  if (nativeBridge && typeof nativeBridge.updateUserPreference === 'function') {
+    const resp = await invokeNativeAsync(
+      'pref',
+      (requestId) =>
+        nativeBridge.updateUserPreference!(
+          requestId,
+          JSON.stringify({
+            currentPreference: req.currentPreference,
+            trackTitle: req.trackTitle,
+            trackPrompt: req.trackPrompt ?? '',
+            trackCategory: req.trackCategory ?? '',
+            trackBpm: req.trackBpm ?? 120,
+            feedback: req.feedback,
+            apiKeyOverride: req.userApiKey?.trim() ?? '',
+          }),
+        ),
+      35_000,
+      '用户偏好异步更新超时。',
+      control,
+    );
+    if (!resp.ok) {
+      if (resp.code === 'ABORTED') throw new AiRequestCancelledError(resp.error);
+      const err = new Error(resp.error || '用户偏好模型更新失败。');
+      logAppError('preference.native', err, { code: resp.code });
+      throw err;
+    }
+    return {
+      summary: resp.summary ?? req.currentPreference.summary,
+      likedKeywords: Array.isArray(resp.likedKeywords) ? resp.likedKeywords : req.currentPreference.likedKeywords,
+      dislikedKeywords: Array.isArray(resp.dislikedKeywords)
+        ? resp.dislikedKeywords
+        : req.currentPreference.dislikedKeywords,
+      model: resp.model || 'gemini-3.1-flash-lite',
+    };
+  }
+
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (req.userApiKey?.trim()) headers['x-user-gemini-key'] = req.userApiKey.trim();
+
+  const resp = await fetchWithControl(
+    'preference.web',
+    '/api/ai/update-preference',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        currentPreference: req.currentPreference,
+        trackTitle: req.trackTitle,
+        trackPrompt: req.trackPrompt,
+        trackCategory: req.trackCategory,
+        trackBpm: req.trackBpm,
+        feedback: req.feedback,
+        likedTracksSample: req.likedTracksSample,
+        dislikedTracksSample: req.dislikedTracksSample,
+      }),
+    },
+    control,
+  );
+  const parsed = await parseJsonResponseSafely<UpdatePreferenceResponse & { error?: string }>(resp);
+  if (!parsed.ok) {
+    throw new Error(`用户偏好接口返回异常 (${resp.status})。`);
+  }
+  if (!resp.ok) {
+    throw new Error(parsed.data.error || `用户偏好更新失败 (${resp.status})`);
+  }
+  return parsed.data;
+}
+
 export async function enhanceMusicPrompt(
   req: EnhancePromptRequest,
+  control?: AiRequestControlOptions,
 ): Promise<EnhancePromptResponse> {
   const nativeBridge = getNativeBridge();
   if (nativeBridge && typeof nativeBridge.enhanceMusicPrompt === 'function') {
@@ -790,14 +1145,19 @@ export async function enhanceMusicPrompt(
             durationSec: req.durationSec,
             bpmHint: req.bpmHint ?? 120,
             withLyrics: Boolean(req.withLyrics),
+            userPreference: req.userPreference ?? '',
             apiKeyOverride: req.userApiKey?.trim() ?? '',
           }),
         ),
       40_000,
       '提示词增强请求超时，请重试。',
+      control,
     );
     if (!resp.ok || !resp.enhancedPrompt) {
-      throw new Error(resp.error || '提示词增强失败。');
+      if (resp.code === 'ABORTED') throw new AiRequestCancelledError(resp.error);
+      const err = new Error(resp.error || '提示词增强失败。');
+      logAppError('enhance.native', err, { code: resp.code });
+      throw err;
     }
     return {
       enhancedPrompt: resp.enhancedPrompt,
@@ -810,16 +1170,22 @@ export async function enhanceMusicPrompt(
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (req.userApiKey?.trim()) headers['x-user-gemini-key'] = req.userApiKey.trim();
 
-  const resp = await fetch('/api/ai/enhance-prompt', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      prompt: req.prompt,
-      durationSec: req.durationSec,
-      bpmHint: req.bpmHint,
-      withLyrics: req.withLyrics,
-    }),
-  });
+  const resp = await fetchWithControl(
+    'enhance.web',
+    '/api/ai/enhance-prompt',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        prompt: req.prompt,
+        durationSec: req.durationSec,
+        bpmHint: req.bpmHint,
+        withLyrics: req.withLyrics,
+        userPreference: req.userPreference,
+      }),
+    },
+    control,
+  );
   const parsed = await parseJsonResponseSafely<EnhancePromptResponse & { error?: string }>(resp);
   if (!parsed.ok) throw new Error(`提示词增强接口返回异常 (${resp.status})。`);
   if (!resp.ok || !parsed.data.enhancedPrompt) {
@@ -830,6 +1196,7 @@ export async function enhanceMusicPrompt(
 
 export async function buildAiRemixBlueprint(
   req: RemixBlueprintRequest,
+  control?: AiRequestControlOptions,
 ): Promise<RemixBlueprintResponse> {
   const nativeBridge = getNativeBridge();
   if (nativeBridge && typeof nativeBridge.buildRemixBlueprint === 'function') {
@@ -852,9 +1219,13 @@ export async function buildAiRemixBlueprint(
         ),
       55_000,
       'AI 听音 Remix 分析超时，请重试。',
+      control,
     );
     if (!resp.ok || !resp.remixPrompt) {
-      throw new Error(resp.error || 'AI 听音 Remix 分析失败。');
+      if (resp.code === 'ABORTED') throw new AiRequestCancelledError(resp.error);
+      const err = new Error(resp.error || 'AI 听音 Remix 分析失败。');
+      logAppError('remix.native', err, { code: resp.code });
+      throw err;
     }
     return {
       remixPrompt: resp.remixPrompt,
@@ -869,20 +1240,25 @@ export async function buildAiRemixBlueprint(
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (req.userApiKey?.trim()) headers['x-user-gemini-key'] = req.userApiKey.trim();
 
-  const resp = await fetch('/api/ai/remix-blueprint', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      sourceTitle: req.sourceTitle,
-      sourceBpm: req.sourceBpm,
-      sourcePrompt: req.sourcePrompt,
-      sourceLyrics: req.sourceLyrics,
-      remixDirection: req.remixDirection,
-      targetDurationSec: req.targetDurationSec,
-      audioBase64: req.audioBase64,
-      audioMimeType: req.audioMimeType,
-    }),
-  });
+  const resp = await fetchWithControl(
+    'remix.web',
+    '/api/ai/remix-blueprint',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        sourceTitle: req.sourceTitle,
+        sourceBpm: req.sourceBpm,
+        sourcePrompt: req.sourcePrompt,
+        sourceLyrics: req.sourceLyrics,
+        remixDirection: req.remixDirection,
+        targetDurationSec: req.targetDurationSec,
+        audioBase64: req.audioBase64,
+        audioMimeType: req.audioMimeType,
+      }),
+    },
+    control,
+  );
   const parsed = await parseJsonResponseSafely<RemixBlueprintResponse & { error?: string }>(resp);
   if (!parsed.ok) throw new Error(`AI Remix 接口返回异常 (${resp.status})。`);
   if (!resp.ok || !parsed.data.remixPrompt) {
@@ -893,6 +1269,7 @@ export async function buildAiRemixBlueprint(
 
 export async function generateRogueStyleIdea(
   req: RogueIdeaRequest,
+  control?: AiRequestControlOptions,
 ): Promise<RogueIdeaResponse> {
   const nativeBridge = getNativeBridge();
   if (nativeBridge && typeof nativeBridge.generateRogueIdea === 'function') {
@@ -909,8 +1286,10 @@ export async function generateRogueStyleIdea(
         ),
       35_000,
       '生成 Rogue 新风格超时。',
+      control,
     );
     if (!resp.ok || !resp.prompt) {
+      if (resp.code === 'ABORTED') throw new AiRequestCancelledError(resp.error);
       throw new Error(resp.error || '生成 Rogue 新风格失败。');
     }
     return {
@@ -925,11 +1304,16 @@ export async function generateRogueStyleIdea(
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (req.userApiKey?.trim()) headers['x-user-gemini-key'] = req.userApiKey.trim();
 
-  const resp = await fetch('/api/ai/rogue-idea', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ avoidStyles: req.avoidStyles, depth: req.depth }),
-  });
+  const resp = await fetchWithControl(
+    'rogueIdea.web',
+    '/api/ai/rogue-idea',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ avoidStyles: req.avoidStyles, depth: req.depth }),
+    },
+    control,
+  );
   const parsed = await parseJsonResponseSafely<RogueIdeaResponse & { error?: string }>(resp);
   if (!parsed.ok) throw new Error(`Rogue 创意接口异常 (${resp.status})。`);
   if (!resp.ok || !parsed.data.prompt) {

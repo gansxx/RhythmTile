@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets
 import java.util.Collections
 import java.util.LinkedHashMap
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import javax.net.ssl.HttpsURLConnection
@@ -46,9 +47,45 @@ class NativeLyriaService(
             "gemini-3.5-flash-lite",
             "gemini-4-neon"
         )
+        private val ALLOWED_IMAGE_MODELS = setOf(
+            "gemini-nano-banana-2.1",
+            "gemini-3.1-flash-image"
+        )
     }
 
-    private val executor: ExecutorService = Executors.newFixedThreadPool(2)
+    private val executor: ExecutorService = Executors.newFixedThreadPool(4)
+    private val activeConnections = ConcurrentHashMap<String, HttpsURLConnection>()
+    private val cancelledRequestIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    fun cancelRequest(requestId: String) {
+        cancelledRequestIds.add(requestId)
+        val conn = activeConnections.remove(requestId)
+        try {
+            conn?.disconnect()
+        } catch (_: Exception) {
+            // Ignore disconnect errors
+        }
+    }
+
+    private fun registerConnection(requestId: String?, conn: HttpsURLConnection) {
+        if (requestId.isNullOrBlank()) return
+        if (cancelledRequestIds.contains(requestId)) {
+            conn.disconnect()
+            throw IllegalStateException("Request cancelled")
+        }
+        activeConnections[requestId] = conn
+    }
+
+    private fun unregisterConnection(requestId: String?, conn: HttpsURLConnection?) {
+        if (requestId != null && conn != null) {
+            activeConnections.remove(requestId, conn)
+        }
+        try {
+            conn?.disconnect()
+        } catch (_: Exception) {
+            // Ignore
+        }
+    }
 
     private val audioCache: MutableMap<String, CachedNativeAudio> = Collections.synchronizedMap(
         object : LinkedHashMap<String, CachedNativeAudio>(4, 0.75f, true) {
@@ -63,56 +100,82 @@ class NativeLyriaService(
     }
 
     fun generateAsync(
+        requestId: String,
         requestJson: String,
         onComplete: (JSONObject) -> Unit
     ) {
         executor.execute {
-            onComplete(executeGeneration(requestJson))
+            onComplete(executeGeneration(requestId, requestJson))
         }
     }
 
     fun classifyMusicAsync(
+        requestId: String,
         requestJson: String,
         onComplete: (JSONObject) -> Unit
     ) {
         executor.execute {
-            onComplete(executeDecisionClassification(requestJson))
+            onComplete(executeDecisionClassification(requestId, requestJson))
         }
     }
 
     fun generateSkinAsync(
+        requestId: String,
         requestJson: String,
         onComplete: (JSONObject) -> Unit
     ) {
         executor.execute {
-            onComplete(executeSkinGeneration(requestJson))
+            onComplete(executeSkinGeneration(requestId, requestJson))
+        }
+    }
+
+    fun generateBackdropImageAsync(
+        requestId: String,
+        requestJson: String,
+        onComplete: (JSONObject) -> Unit
+    ) {
+        executor.execute {
+            onComplete(executeBackdropImageGeneration(requestId, requestJson))
+        }
+    }
+
+    fun updatePreferenceAsync(
+        requestId: String,
+        requestJson: String,
+        onComplete: (JSONObject) -> Unit
+    ) {
+        executor.execute {
+            onComplete(executePreferenceUpdate(requestId, requestJson))
         }
     }
 
     fun enhancePromptAsync(
+        requestId: String,
         requestJson: String,
         onComplete: (JSONObject) -> Unit
     ) {
         executor.execute {
-            onComplete(executeEnhancePrompt(requestJson))
+            onComplete(executeEnhancePrompt(requestId, requestJson))
         }
     }
 
     fun buildRemixBlueprintAsync(
+        requestId: String,
         requestJson: String,
         onComplete: (JSONObject) -> Unit
     ) {
         executor.execute {
-            onComplete(executeRemixBlueprint(requestJson))
+            onComplete(executeRemixBlueprint(requestId, requestJson))
         }
     }
 
     fun generateRogueIdeaAsync(
+        requestId: String,
         requestJson: String,
         onComplete: (JSONObject) -> Unit
     ) {
         executor.execute {
-            onComplete(executeRogueIdea(requestJson))
+            onComplete(executeRogueIdea(requestId, requestJson))
         }
     }
 
@@ -125,11 +188,16 @@ class NativeLyriaService(
     }
 
     fun shutdown() {
+        cancelledRequestIds.clear()
+        for (conn in activeConnections.values) {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+        activeConnections.clear()
         audioCache.clear()
         executor.shutdownNow()
     }
 
-    private fun executeGeneration(requestJson: String): JSONObject {
+    private fun executeGeneration(requestId: String, requestJson: String): JSONObject {
         val req = try {
             JSONObject(requestJson)
         } catch (_: Exception) {
@@ -221,6 +289,7 @@ class NativeLyriaService(
                 setRequestProperty("x-goog-api-key", apiKey)
                 setRequestProperty("User-Agent", "aistudio-build")
             }
+            registerConnection(requestId, connection)
 
             OutputStreamWriter(connection.outputStream, StandardCharsets.UTF_8).use { writer ->
                 writer.write(bodyJson)
@@ -278,17 +347,20 @@ class NativeLyriaService(
         } catch (_: java.net.SocketTimeoutException) {
             errorJson("Google Lyria 生成超时，请尝试选择 15s/30s 短曲或检查网络后重试。", "NETWORK_TIMEOUT")
         } catch (e: Exception) {
+            if (cancelledRequestIds.remove(requestId)) {
+                return errorJson("已提前结束请求。", "ABORTED")
+            }
             val detail = e.localizedMessage?.take(180).orEmpty()
             errorJson(
                 if (detail.isNotBlank()) "Android 原生请求 Lyria 失败：$detail" else "Android 原生请求 Lyria 失败，请检查网络连接。",
                 "NATIVE_NETWORK_ERROR"
             )
         } finally {
-            connection?.disconnect()
+            unregisterConnection(requestId, connection)
         }
     }
 
-    private fun executeDecisionClassification(requestJson: String): JSONObject {
+    private fun executeDecisionClassification(requestId: String, requestJson: String): JSONObject {
         val req = try {
             JSONObject(requestJson)
         } catch (_: Exception) {
@@ -362,6 +434,7 @@ class NativeLyriaService(
                 setRequestProperty("x-goog-api-key", apiKey)
                 setRequestProperty("User-Agent", "aistudio-build")
             }
+            registerConnection(requestId, conn)
             OutputStreamWriter(conn.outputStream, StandardCharsets.UTF_8).use {
                 it.write(body.toString())
                 it.flush()
@@ -393,13 +466,16 @@ class NativeLyriaService(
                 .put("energyLevel", energy)
                 .put("model", "gemini-decision-1")
         } catch (e: Exception) {
+            if (cancelledRequestIds.remove(requestId)) {
+                return errorJson("已提前结束请求。", "ABORTED")
+            }
             errorJson("Android 原生分类请求失败：${e.localizedMessage?.take(140) ?: "网络错误"}", "CLASSIFY_ERROR")
         } finally {
-            conn?.disconnect()
+            unregisterConnection(requestId, conn)
         }
     }
 
-    private fun executeSkinGeneration(requestJson: String): JSONObject {
+    private fun executeSkinGeneration(requestId: String, requestJson: String): JSONObject {
         val req = try {
             JSONObject(requestJson)
         } catch (_: Exception) {
@@ -411,8 +487,23 @@ class NativeLyriaService(
         val audioMimeType = req.optString("audioMimeType", "audio/wav").trim().ifEmpty { "audio/wav" }
         val musicMeta = req.optJSONObject("musicMeta")
         val energySections = req.optJSONArray("energySections")
-        if (prompt.isEmpty() && musicMeta == null && audioBase64.isEmpty()) {
-            return errorJson("请输入皮肤风格描述。", "INVALID_PROMPT")
+        val baseSkinObj = req.optJSONObject("baseSkin")
+
+        val rawRefImages = req.optJSONArray("referenceImages")
+        val refImages = mutableListOf<LyriaInputImage>()
+        if (rawRefImages != null) {
+            for (i in 0 until minOf(2, rawRefImages.length())) {
+                val imgObj = rawRefImages.optJSONObject(i) ?: continue
+                val mime = imgObj.optString("mimeType", "").trim().lowercase()
+                val dataB64 = imgObj.optString("dataBase64", "").trim()
+                if (mime in ALLOWED_IMAGE_MIMES && dataB64.isNotEmpty() && dataB64.length <= 3_500_000) {
+                    refImages.add(LyriaInputImage(mime, dataB64))
+                }
+            }
+        }
+
+        if (prompt.isEmpty() && musicMeta == null && audioBase64.isEmpty() && refImages.isEmpty()) {
+            return errorJson("请输入皮肤风格描述或上传参考图片。", "INVALID_PROMPT")
         }
 
         val sectionsSummary = buildString {
@@ -439,16 +530,34 @@ class NativeLyriaService(
         }
 
         val userDesignPrompt = buildString {
-            append("Design a complete structural GameSkinPack JSON with segmented dynamicEffects for: ")
-            append(if (prompt.isNotBlank()) prompt else "the analyzed music track")
+            if (baseSkinObj != null) {
+                val uiObj = baseSkinObj.optJSONObject("ui")
+                if (uiObj != null && uiObj.optString("backdropUrl", "").startsWith("data:image/")) {
+                    uiObj.remove("backdropUrl")
+                }
+                append("SECOND-PASS REFINEMENT: Modify the EXISTING GameSkinPack JSON according to: ")
+                append(if (prompt.isNotBlank()) prompt else "Polish aesthetic and dynamic contrast")
+                append(". Keep existing structural continuity unless asked to change.\n")
+                if (refImages.isNotEmpty()) {
+                    append("Also harmonize colors, lighting, and texture with the attached reference image(s).\n")
+                }
+                append("\nExisting Skin JSON:\n").append(baseSkinObj.toString().take(6000))
+            } else {
+                append("Design a complete structural GameSkinPack JSON with segmented dynamicEffects for: ")
+                append(if (prompt.isNotBlank()) prompt else "the provided reference image and music track")
+                if (refImages.isNotEmpty()) {
+                    append("\nStudy the attached reference image(s) carefully and build the color palette, texture mood, typography, and tile style from them.")
+                }
+            }
             if (sectionsSummary.isNotBlank()) {
                 append("\n\nMusical Analysis Context:\n").append(sectionsSummary)
             }
         }
 
         val provider = if (req.optString("provider", "gemini") == "openai") "openai" else "gemini"
+        val temperature = if (baseSkinObj != null) 0.65 else 0.9
         val systemPrompt =
-            "You are a 2D rhythm-tile game art director. Return ONLY one valid JSON object matching GameSkinPack {name, description, styleTag, isLight, ui:{fontStyle,borderRadiusPx,borderWidthPx,shadowStyle,surfacePattern,hudStyle,backdropMode,canvasBaseColor,scrimTop,scrimBottom,surfaceBg,surfaceAltBg,borderColor,accentHex,accentTextHex,textPrimary,textMuted,dangerHex}, canvas:{trackBg,trackLaneAltBg,trackBorder,laneDivider,hitPadBg,hitPadActiveBg,whiteTileErrorFill,tileShape,tileTexture,tileBorderWidth,tileFillTop,tileFillBottom,tileBorderColor,tileHighlight,tileHoldColor,tileChordColor,judgmentLineStyle,judgmentLineColor,judgmentGlowColor,particleShape,particleColors,hitRingStyle,spectrumColor,ambientEffect,scanlineOpacity,pixelateCanvas,laneHighlightStyle}, dynamicEffects:{enabled,opacityPulse:{trackMin,trackMax,tileMin,tileMax,speedHz,beatReactive},backgroundMotion:{mode,palette,speed,beatFlashStrength},sections:[{intensity,startRatio,endRatio,trackOpacity,tileOpacity,bgColorA,bgColorB,accentOverride,backdropModeOverride,ambientOverride,pulseIntensity,scanlineBoost}]}}. Make structural changes AND dynamicEffects sections (calm/groove/chorus/drop) with smooth opacity breathing and background motion while keeping tiles readable."
+            "You are a 2D rhythm-tile game art director. Return ONLY one valid JSON object matching GameSkinPack {name, description, styleTag, isLight, ui:{fontStyle,borderRadiusPx,borderWidthPx,shadowStyle,surfacePattern,hudStyle,backdropMode,backdropImageMotion,canvasBaseColor,scrimTop,scrimBottom,surfaceBg,surfaceAltBg,borderColor,accentHex,accentTextHex,textPrimary,textMuted,dangerHex}, canvas:{trackBg,trackLaneAltBg,trackBorder,laneDivider,hitPadBg,hitPadActiveBg,whiteTileErrorFill,tileShape,tileTexture,tileBorderWidth,tileFillTop,tileFillBottom,tileBorderColor,tileHighlight,tileHoldColor,tileChordColor,judgmentLineStyle,judgmentLineColor,judgmentGlowColor,particleShape,particleColors,hitRingStyle,spectrumColor,ambientEffect,scanlineOpacity,pixelateCanvas,laneHighlightStyle}, dynamicEffects:{enabled,opacityPulse:{trackMin,trackMax,tileMin,tileMax,speedHz,beatReactive},backgroundMotion:{mode,palette,speed,beatFlashStrength},sections:[{intensity,startRatio,endRatio,trackOpacity,tileOpacity,bgColorA,bgColorB,accentOverride,backdropModeOverride,ambientOverride,pulseIntensity,scanlineBoost}]}}. Make structural changes AND dynamicEffects sections (calm/groove/chorus/drop) with smooth opacity breathing and background motion while keeping tiles readable."
 
         var conn: HttpsURLConnection? = null
         return try {
@@ -470,24 +579,39 @@ class NativeLyriaService(
                 val endpoint = if (rawBase.endsWith("/chat/completions")) rawBase else "$rawBase/chat/completions"
                 val model = req.optString("openaiModel", "gpt-4o-mini").trim().ifEmpty { "gpt-4o-mini" }
 
+                val userMsgContent: Any = if (refImages.isNotEmpty()) {
+                    val arr = org.json.JSONArray().put(JSONObject().put("type", "text").put("text", userDesignPrompt))
+                    for (img in refImages) {
+                        arr.put(
+                            JSONObject()
+                                .put("type", "image_url")
+                                .put("image_url", JSONObject().put("url", "data:${img.mimeType};base64,${img.dataBase64}"))
+                        )
+                    }
+                    arr
+                } else {
+                    userDesignPrompt
+                }
+
                 val messages = org.json.JSONArray()
                     .put(JSONObject().put("role", "system").put("content", systemPrompt))
-                    .put(JSONObject().put("role", "user").put("content", userDesignPrompt))
+                    .put(JSONObject().put("role", "user").put("content", userMsgContent))
                 val body = JSONObject()
                     .put("model", model)
-                    .put("temperature", 0.9)
+                    .put("temperature", temperature)
                     .put("response_format", JSONObject().put("type", "json_object"))
                     .put("messages", messages)
 
                 conn = (URL(endpoint).openConnection() as HttpsURLConnection).apply {
                     requestMethod = "POST"
                     connectTimeout = CONNECT_TIMEOUT_MS
-                    readTimeout = 45_000
+                    readTimeout = 50_000
                     doInput = true
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                     setRequestProperty("Authorization", "Bearer $apiKey")
                 }
+                registerConnection(requestId, conn)
                 OutputStreamWriter(conn.outputStream, StandardCharsets.UTF_8).use {
                     it.write(body.toString())
                     it.flush()
@@ -512,6 +636,16 @@ class NativeLyriaService(
 
                 val userParts = org.json.JSONArray()
                     .put(JSONObject().put("text", userDesignPrompt))
+                for (img in refImages) {
+                    userParts.put(
+                        JSONObject().put(
+                            "inlineData",
+                            JSONObject()
+                                .put("mimeType", img.mimeType)
+                                .put("data", img.dataBase64)
+                        )
+                    )
+                }
                 if (audioBase64.isNotEmpty() && audioBase64.length <= 4_500_000) {
                     userParts.put(
                         JSONObject().put(
@@ -534,7 +668,7 @@ class NativeLyriaService(
                     .put(
                         "generationConfig",
                         JSONObject()
-                            .put("temperature", 0.9)
+                            .put("temperature", temperature)
                             .put("responseMimeType", "application/json")
                     )
 
@@ -548,6 +682,7 @@ class NativeLyriaService(
                     setRequestProperty("x-goog-api-key", apiKey)
                     setRequestProperty("User-Agent", "aistudio-build")
                 }
+                registerConnection(requestId, conn)
                 OutputStreamWriter(conn.outputStream, StandardCharsets.UTF_8).use {
                     it.write(body.toString())
                     it.flush()
@@ -563,13 +698,199 @@ class NativeLyriaService(
                 return JSONObject().put("ok", true).put("skinJson", extracted).put("provider", "gemini").put("model", model)
             }
         } catch (e: Exception) {
+            if (cancelledRequestIds.remove(requestId)) {
+                return errorJson("已提前结束请求。", "ABORTED")
+            }
             errorJson("Android 原生皮肤生成失败：${e.localizedMessage?.take(140) ?: "网络错误"}", "SKIN_ERROR")
         } finally {
-            conn?.disconnect()
+            unregisterConnection(requestId, conn)
         }
     }
 
-    private fun executeEnhancePrompt(requestJson: String): JSONObject {
+    private fun executeBackdropImageGeneration(requestId: String, requestJson: String): JSONObject {
+        val req = try {
+            JSONObject(requestJson)
+        } catch (_: Exception) {
+            return errorJson("背景生图请求参数无效。", "INVALID_REQUEST")
+        }
+        val overrideKey = req.optString("apiKeyOverride", "").trim()
+        val apiKey = if (overrideKey.isNotEmpty()) overrideKey else keyStore.readApiKeyForNativeUse().orEmpty()
+        if (apiKey.isEmpty()) {
+            return errorJson("生图模型需要配置 Gemini API Key。", "API_KEY_MISSING")
+        }
+        val requestedModel = req.optString("model", "gemini-nano-banana-2.1").trim()
+        val model = if (ALLOWED_IMAGE_MODELS.contains(requestedModel)) requestedModel else "gemini-nano-banana-2.1"
+
+        val rawPrompt = req.optString("prompt", "").trim().take(600)
+        val skinName = req.optString("skinName", "Rhythm Tiles").trim()
+        val styleTag = req.optString("styleTag", "music visual").trim()
+        val rawPalette = req.optJSONArray("palette")
+        val paletteList = mutableListOf<String>()
+        if (rawPalette != null) {
+            for (i in 0 until minOf(4, rawPalette.length())) {
+                val c = rawPalette.optString(i, "").trim()
+                if (c.isNotEmpty()) paletteList.add(c)
+            }
+        }
+        val paletteHint = if (paletteList.isNotEmpty()) "Color palette harmony: ${paletteList.joinToString(", ")}. " else ""
+        val fullPrompt =
+            "Atmospheric vertical 9:16 mobile rhythm-game background wallpaper art for theme \"$skinName\" ($styleTag). " +
+                paletteHint +
+                "Visual concept: ${if (rawPrompt.isNotEmpty()) rawPrompt else "Match reference aesthetic"}. " +
+                "Cohesive ambient lighting, dreamy depth, subtle center calm so 4 vertical piano lanes remain readable over it. NO text, NO logos, NO UI buttons, NO watermarks."
+
+        val inputArray = org.json.JSONArray().put(
+            JSONObject().put("type", "text").put("text", fullPrompt)
+        )
+        val rawRefImages = req.optJSONArray("referenceImages")
+        var hasRef = false
+        if (rawRefImages != null) {
+            for (i in 0 until minOf(2, rawRefImages.length())) {
+                val imgObj = rawRefImages.optJSONObject(i) ?: continue
+                val mime = imgObj.optString("mimeType", "").trim().lowercase()
+                val dataB64 = imgObj.optString("dataBase64", "").trim()
+                if (mime in ALLOWED_IMAGE_MIMES && dataB64.isNotEmpty() && dataB64.length <= 3_500_000) {
+                    hasRef = true
+                    inputArray.put(
+                        JSONObject()
+                            .put("type", "image")
+                            .put("data", dataB64)
+                            .put("mime_type", mime)
+                    )
+                }
+            }
+        }
+        if (rawPrompt.isEmpty() && !hasRef) {
+            return errorJson("请提供背景图像创作描述或参考图。", "INVALID_PROMPT")
+        }
+
+        val body = JSONObject()
+            .put("model", model)
+            .put("input", inputArray)
+            .put(
+                "response_format",
+                JSONObject()
+                    .put("type", "image")
+                    .put("aspect_ratio", "9:16")
+                    .put("image_size", "1K")
+            )
+
+        var conn: HttpsURLConnection? = null
+        return try {
+            conn = (URL(GEMINI_INTERACTIONS_URL).openConnection() as HttpsURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = 75_000
+                doInput = true
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("x-goog-api-key", apiKey)
+                setRequestProperty("Api-Revision", "2026-05-20")
+                setRequestProperty("User-Agent", "aistudio-build")
+            }
+            registerConnection(requestId, conn)
+            OutputStreamWriter(conn.outputStream, StandardCharsets.UTF_8).use {
+                it.write(body.toString())
+                it.flush()
+            }
+            val status = conn.responseCode
+            if (status !in 200..299) {
+                return errorJson("AI 背景生图失败 ($status)：${readStreamSafe(conn.errorStream).take(160)}", "HTTP_$status")
+            }
+            val parsed = JSONObject(readStreamSafe(conn.inputStream))
+            val outImg = parsed.optJSONObject("output_image")
+            var outData = outImg?.optString("data", "").orEmpty()
+            var outMime = outImg?.optString("mime_type", "").orEmpty()
+                .ifEmpty { outImg?.optString("mimeType", "").orEmpty() }
+                .ifEmpty { "image/png" }
+
+            if (outData.isEmpty()) {
+                val outputs = parsed.optJSONArray("outputs")
+                if (outputs != null) {
+                    for (i in 0 until outputs.length()) {
+                        val item = outputs.optJSONObject(i) ?: continue
+                        if (item.optString("type") == "image") {
+                            val d = item.optString("data", "")
+                            if (d.isNotEmpty()) {
+                                outData = d
+                                outMime = item.optString("mime_type", "")
+                                    .ifEmpty { item.optString("mimeType", "image/png") }
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if (outData.isEmpty()) {
+                return errorJson("生图模型未返回图像数据，请重试。", "EMPTY_IMAGE")
+            }
+            JSONObject()
+                .put("ok", true)
+                .put("imageBase64", outData)
+                .put("mimeType", outMime)
+                .put("model", model)
+        } catch (e: Exception) {
+            if (cancelledRequestIds.remove(requestId)) {
+                return errorJson("已提前结束请求。", "ABORTED")
+            }
+            errorJson("Android 原生背景生图失败：${e.localizedMessage?.take(140) ?: "网络错误"}", "IMAGE_GEN_ERROR")
+        } finally {
+            unregisterConnection(requestId, conn)
+        }
+    }
+
+    private fun executePreferenceUpdate(requestId: String, requestJson: String): JSONObject {
+        val req = try {
+            JSONObject(requestJson)
+        } catch (_: Exception) {
+            return errorJson("用户偏好更新参数无效。", "INVALID_REQUEST")
+        }
+        val overrideKey = req.optString("apiKeyOverride", "").trim()
+        val apiKey = if (overrideKey.isNotEmpty()) overrideKey else keyStore.readApiKeyForNativeUse().orEmpty()
+        if (apiKey.isEmpty()) {
+            return errorJson("未配置 Gemini API Key，无法异步分析用户偏好。", "API_KEY_MISSING")
+        }
+
+        val feedback = if (req.optString("feedback") == "dislike") "dislike" else "like"
+        val trackTitle = req.optString("trackTitle", "未命名曲目").take(80)
+        val trackCategory = req.optString("trackCategory", "")
+        val trackBpm = req.optInt("trackBpm", 120)
+        val trackPrompt = req.optString("trackPrompt", "").take(320)
+        val currentPref = req.optJSONObject("currentPreference")
+        val existingSummary = currentPref?.optString("summary", "").orEmpty().take(400)
+
+        val userText = buildString {
+            append("Player clicked \"").append(feedback.uppercase()).append("\" on track: \"").append(trackTitle).append("\"\n")
+            if (trackCategory.isNotBlank()) append("Category: ").append(trackCategory).append('\n')
+            append("Tempo: ").append(trackBpm).append(" BPM\n")
+            if (trackPrompt.isNotBlank()) append("Track Prompt/Desc: ").append(trackPrompt).append('\n')
+            append("Existing Preference Summary: ").append(if (existingSummary.isNotBlank()) existingSummary else "(empty)").append('\n')
+        }
+
+        val model = "gemini-3.1-flash-lite"
+        val sysPrompt = "You maintain a concise, actionable musical taste profile for a rhythm-game player so future AI music generation matches their tastes. Synthesize the new like/dislike feedback with any existing preference summary. Output ONLY valid JSON: {\"summary\":\"Concise Chinese summary <=180 chars describing preferred genres, instruments, tempo/BPM range, mood, and elements to avoid\",\"likedKeywords\":[\"3-8 short tags\"],\"dislikedKeywords\":[\"0-6 short tags to avoid\"]}"
+
+        val parsed = callGeminiJsonHelper(
+            requestId = requestId,
+            apiKey = apiKey,
+            model = model,
+            systemPrompt = sysPrompt,
+            userParts = org.json.JSONArray().put(JSONObject().put("text", userText)),
+            errorPrefix = "偏好更新失败"
+        ) ?: return errorJson(
+            if (cancelledRequestIds.remove(requestId)) "已提前结束请求。" else "用户偏好模型更新失败。",
+            "PREFERENCE_UPDATE_ERROR"
+        )
+
+        return JSONObject()
+            .put("ok", true)
+            .put("summary", parsed.optString("summary", existingSummary))
+            .put("likedKeywords", parsed.optJSONArray("likedKeywords") ?: org.json.JSONArray())
+            .put("dislikedKeywords", parsed.optJSONArray("dislikedKeywords") ?: org.json.JSONArray())
+            .put("model", model)
+    }
+
+    private fun executeEnhancePrompt(requestId: String, requestJson: String): JSONObject {
         val req = try {
             JSONObject(requestJson)
         } catch (_: Exception) {
@@ -584,16 +905,20 @@ class NativeLyriaService(
         val durationSec = req.optInt("durationSec", 90)
         val bpmHint = req.optInt("bpmHint", 120)
         val withLyrics = req.optBoolean("withLyrics", false)
+        val userPref = req.optString("userPreference", "").trim().take(400)
         val model = "gemini-3.1-flash-lite"
 
         val sysPrompt = "You are a Google Lyria 3.5 prompt engineer for a piano-tiles rhythm game. Expand the user's brief music idea into a vivid, rich Lyria 3.5 prompt specifying instruments, BPM, mood, rhythmic phrasing, and section progression for ~${durationSec}s. ${if (withLyrics) "Include structured [Verse]/[Chorus]/[Bridge] lyrics matching the theme." else "Make it instrumental with crisp rhythmic accents."} Return ONLY JSON: {\"enhancedPrompt\":\"...\",\"suggestedTitle\":\"Chinese <=12 chars\",\"suggestedBpm\":70..175}"
+        val userMsg = "User music idea: $prompt (target ~${durationSec}s, ~${bpmHint} BPM)" +
+            if (userPref.isNotEmpty()) "\nRespect user's saved musical preference profile: $userPref" else ""
 
         return callGeminiJsonHelper(
+            requestId = requestId,
             apiKey = apiKey,
             model = model,
             systemPrompt = sysPrompt,
             userParts = org.json.JSONArray().put(
-                JSONObject().put("text", "User music idea: $prompt (target ~${durationSec}s, ~${bpmHint} BPM)")
+                JSONObject().put("text", userMsg)
             ),
             errorPrefix = "提示词增强失败"
         )?.let { parsed ->
@@ -603,10 +928,13 @@ class NativeLyriaService(
                 .put("suggestedTitle", parsed.optString("suggestedTitle", ""))
                 .put("suggestedBpm", parsed.optInt("suggestedBpm", bpmHint))
                 .put("model", model)
-        } ?: errorJson("提示词增强未能返回有效结构，请重试。", "ENHANCE_ERROR")
+        } ?: errorJson(
+            if (cancelledRequestIds.remove(requestId)) "已提前结束请求。" else "提示词增强未能返回有效结构，请重试。",
+            "ENHANCE_ERROR"
+        )
     }
 
-    private fun executeRemixBlueprint(requestJson: String): JSONObject {
+    private fun executeRemixBlueprint(requestId: String, requestJson: String): JSONObject {
         val req = try {
             JSONObject(requestJson)
         } catch (_: Exception) {
@@ -649,12 +977,16 @@ class NativeLyriaService(
         }
 
         val parsed = callGeminiJsonHelper(
+            requestId = requestId,
             apiKey = apiKey,
             model = model,
             systemPrompt = "You are a master music producer and remix arranger.",
             userParts = parts,
             errorPrefix = "AI Remix 分析失败"
-        ) ?: return errorJson("AI Remix 分析失败，请重试。", "REMIX_ANALYSIS_ERROR")
+        ) ?: return errorJson(
+            if (cancelledRequestIds.remove(requestId)) "已提前结束请求。" else "AI Remix 分析失败，请重试。",
+            "REMIX_ANALYSIS_ERROR"
+        )
 
         return JSONObject()
             .put("ok", true)
@@ -666,7 +998,7 @@ class NativeLyriaService(
             .put("model", model)
     }
 
-    private fun executeRogueIdea(requestJson: String): JSONObject {
+    private fun executeRogueIdea(requestId: String, requestJson: String): JSONObject {
         val req = try {
             JSONObject(requestJson)
         } catch (_: Exception) {
@@ -681,6 +1013,7 @@ class NativeLyriaService(
         val model = "gemini-3.1-flash-lite"
 
         val parsed = callGeminiJsonHelper(
+            requestId = requestId,
             apiKey = apiKey,
             model = model,
             systemPrompt = "You are a rhythm game director designing Rogue-like music stages. Propose a fresh, contrasting musical genre & prompt for Lyria 3.5 (~180s). Avoid repeating recent styles: [$avoidStyles]. Return ONLY JSON: {\"title\":\"Chinese <=12 chars\",\"prompt\":\"detailed English Lyria 3.5 prompt with instruments, groove, and dynamic arc\",\"bpmHint\":100..168,\"styleTag\":\"Chinese <=8 chars\",\"categoryLabel\":\"Chinese <=6 chars\"}",
@@ -688,7 +1021,10 @@ class NativeLyriaService(
                 JSONObject().put("text", "Generate a bold new Rogue Stage #$depth music concept distinct from: $avoidStyles")
             ),
             errorPrefix = "Rogue 风格生成失败"
-        ) ?: return errorJson("生成 Rogue 新风格失败。", "ROGUE_IDEA_ERROR")
+        ) ?: return errorJson(
+            if (cancelledRequestIds.remove(requestId)) "已提前结束请求。" else "生成 Rogue 新风格失败。",
+            "ROGUE_IDEA_ERROR"
+        )
 
         return JSONObject()
             .put("ok", true)
@@ -701,6 +1037,7 @@ class NativeLyriaService(
     }
 
     private fun callGeminiJsonHelper(
+        requestId: String,
         apiKey: String,
         model: String,
         systemPrompt: String,
@@ -729,6 +1066,7 @@ class NativeLyriaService(
                 setRequestProperty("x-goog-api-key", apiKey)
                 setRequestProperty("User-Agent", "aistudio-build")
             }
+            registerConnection(requestId, conn)
             OutputStreamWriter(conn.outputStream, StandardCharsets.UTF_8).use {
                 it.write(body.toString())
                 it.flush()
@@ -744,7 +1082,7 @@ class NativeLyriaService(
         } catch (_: Exception) {
             null
         } finally {
-            conn?.disconnect()
+            unregisterConnection(requestId, conn)
         }
     }
 

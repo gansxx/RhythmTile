@@ -1,4 +1,64 @@
+import { useState } from 'react';
 import type { GameSkinPack } from '../game/skinEngine';
+
+interface AppIconBadgeProps {
+  skin: GameSkinPack;
+  sizeClassName?: string;
+}
+
+export function AppIconBadge({
+  skin,
+  sizeClassName = 'w-10 h-10 sm:w-11 sm:h-11',
+}: AppIconBadgeProps) {
+  const [imgFailed, setImgFailed] = useState(false);
+  const iconRadius = `${Math.min(12, skin.ui.borderRadiusPx)}px`;
+
+  return (
+    <div
+      className={`${sizeClassName} shrink-0 overflow-hidden border-solid flex items-center justify-center`}
+      style={{
+        borderRadius: iconRadius,
+        borderWidth: `${skin.ui.borderWidthPx}px`,
+        borderColor: skin.ui.accentHex,
+        backgroundColor: '#0C1229',
+        boxShadow:
+          skin.ui.shadowStyle === 'hard-pixel'
+            ? '3px 3px 0px rgba(0,0,0,0.88)'
+            : '0 4px 12px rgba(0,0,0,0.28)',
+      }}
+    >
+      {!imgFailed ? (
+        <img
+          src="/icon-192.png"
+          alt="音律黑块图标"
+          onError={() => setImgFailed(true)}
+          className="w-full h-full object-cover block"
+          style={{
+            imageRendering: skin.canvas.pixelateCanvas ? 'pixelated' : 'auto',
+          }}
+        />
+      ) : (
+        <svg
+          viewBox="0 0 108 108"
+          className="w-full h-full block"
+          aria-hidden="true"
+        >
+          <rect width="108" height="108" fill="#0C1229" />
+          <rect x="20" y="16" width="14" height="76" rx="3" fill="#16224A" />
+          <rect x="38" y="16" width="14" height="76" rx="3" fill="#1A2856" />
+          <rect x="56" y="16" width="14" height="76" rx="3" fill="#16224A" />
+          <rect x="74" y="16" width="14" height="76" rx="3" fill="#1A2856" />
+          <rect x="21" y="20" width="12" height="22" rx="3" fill="#38BDF8" />
+          <rect x="39" y="50" width="12" height="28" rx="3" fill="#A855F7" />
+          <rect x="57" y="26" width="12" height="28" rx="3" fill="#22D3EE" />
+          <rect x="75" y="38" width="12" height="24" rx="3" fill="#818CF8" />
+          <rect x="16" y="71" width="76" height="3" rx="1.5" fill="#F8FAFC" />
+          <polygon points="45,65 49,72.5 45,80 41,72.5" fill="#FDE047" />
+        </svg>
+      )}
+    </div>
+  );
+}
 
 interface TitleEmblemProps {
   skin: GameSkinPack;
@@ -6,31 +66,9 @@ interface TitleEmblemProps {
 }
 
 export function TitleEmblem({ skin, compact = false }: TitleEmblemProps) {
-  const iconRadius = `${Math.min(12, skin.ui.borderRadiusPx)}px`;
-
   return (
     <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-      <div
-        className="w-10 h-10 sm:w-11 sm:h-11 shrink-0 overflow-hidden border-solid"
-        style={{
-          borderRadius: iconRadius,
-          borderWidth: `${skin.ui.borderWidthPx}px`,
-          borderColor: skin.ui.accentHex,
-          boxShadow:
-            skin.ui.shadowStyle === 'hard-pixel'
-              ? '3px 3px 0px rgba(0,0,0,0.88)'
-              : '0 4px 12px rgba(0,0,0,0.28)',
-        }}
-      >
-        <img
-          src="/icon-192.png"
-          alt="音律黑块图标"
-          className="w-full h-full object-cover block"
-          style={{
-            imageRendering: skin.canvas.pixelateCanvas ? 'pixelated' : 'auto',
-          }}
-        />
-      </div>
+      <AppIconBadge skin={skin} />
 
       <div className="min-w-0">
         <h1

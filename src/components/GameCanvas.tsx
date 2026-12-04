@@ -125,6 +125,7 @@ export function GameCanvas({
 }: GameCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const backdropImgRef = useRef<HTMLImageElement | null>(null);
 
   const phaseRef = useRef(phase);
   const stageRef = useRef(stage);
@@ -151,6 +152,7 @@ export function GameCanvas({
   };
 
   const simRef = useRef({
+    boundEngine: null as RhythmGameEngine | null,
     songTimeSec: 0,
     lastFrameMs: 0,
     hitstopSec: 0,
@@ -232,6 +234,8 @@ export function GameCanvas({
 
   useEffect(() => {
     const sim = simRef.current;
+    const engine = engineRef.current;
+    sim.boundEngine = engine;
     sim.songTimeSec = 0;
     sim.hitstopSec = 0;
     sim.trauma = 0;
@@ -243,7 +247,7 @@ export function GameCanvas({
     sim.laneHeld = [false, false, false, false];
     sim.pointerToLane.clear();
     sim.heldKeys.clear();
-    sim.lastSyncedLives = 3;
+    sim.lastSyncedLives = engine ? engine.lives : 3;
     sim.lastSyncedCombo = 0;
     sim.lastSyncedModuleIdx = -1;
     sim.lastSyncedScore = -1;
@@ -258,7 +262,7 @@ export function GameCanvas({
     for (const p of sim.particles) p.active = false;
     for (const r of sim.rings) r.active = false;
     for (const f of sim.feedbacks) f.active = false;
-  }, [runSessionId]);
+  }, [runSessionId, engineRef]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -651,7 +655,7 @@ export function GameCanvas({
       const sim = simRef.current;
       const rawDt = sim.lastFrameMs > 0 ? (nowMs - sim.lastFrameMs) / 1000 : 1 / 60;
       sim.lastFrameMs = nowMs;
-      const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+      let dt = Math.min(Math.max(rawDt, 0.001), 0.05);
 
       const curPhase = phaseRef.current;
       const curSkin = skinRef.current;
@@ -659,7 +663,44 @@ export function GameCanvas({
       const engine = engineRef.current;
       const tr = sim.trackRect;
       const hasDynamicFx = Boolean(curSkin.dynamicEffects?.enabled);
-      const isProcedural = curSkin.ui.backdropMode !== 'image' || hasDynamicFx;
+      const hasImageMotion =
+        curSkin.ui.backdropMode === 'image' &&
+        (curSkin.ui.backdropImageMotion ?? (hasDynamicFx ? 'ken-burns' : 'none')) !== 'none';
+      const isProcedural = curSkin.ui.backdropMode !== 'image' || hasDynamicFx || hasImageMotion;
+
+      // Synchronous engine-switch guard: prevents stale songTimeSec from a previous stage
+      // (e.g., Rogue stage 3 -> AI-generated Rogue stage 4) from leaking into engine.tick()
+      // before React commits the runSessionId useEffect reset.
+      if (curPhase === 'playing' && engine && sim.boundEngine !== engine) {
+        sim.boundEngine = engine;
+        sim.songTimeSec = 0;
+        sim.hitstopSec = 0;
+        sim.trauma = 0;
+        sim.judgePulse = 0;
+        sim.needsStaticRedraw = true;
+        sim.laneFlash = [0, 0, 0, 0];
+        sim.laneBeam = [0, 0, 0, 0];
+        sim.laneErrorFlash = [0, 0, 0, 0];
+        sim.laneHeld = [false, false, false, false];
+        sim.pointerToLane.clear();
+        sim.heldKeys.clear();
+        sim.lastSyncedLives = engine.lives;
+        sim.lastSyncedCombo = 0;
+        sim.lastSyncedModuleIdx = -1;
+        sim.lastSyncedScore = -1;
+        sim.lastSyncedLap = 1;
+        sim.lastSyncedFever = false;
+        sim.endDelaySec = 0;
+        sim.pendingEndSnapshot = null;
+        sim.timingSamples = [];
+        sim.lastTimingLabel = '';
+        sim.lastTimingLabelLife = 0;
+        sim.centerBanner.active = false;
+        for (const p of sim.particles) p.active = false;
+        for (const r of sim.rings) r.active = false;
+        for (const f of sim.feedbacks) f.active = false;
+        dt = 0;
+      }
 
       if (curPhase !== 'playing' && !sim.needsStaticRedraw && !isProcedural) {
         rafId = window.requestAnimationFrame(renderFrame);
@@ -700,7 +741,11 @@ export function GameCanvas({
               sim.songTimeSec += dt;
             } else {
               const audioT = audioPlayer.getCurrentTimeSec();
-              if (audioT > 0.001 && Math.abs(audioT - sim.songTimeSec) < 0.35) {
+              const validAudioSync =
+                audioT > 0.001 &&
+                Math.abs(audioT - sim.songTimeSec) < 0.35 &&
+                !(sim.songTimeSec < 0.25 && audioT > 1.5);
+              if (validAudioSync) {
                 sim.songTimeSec = Math.max(sim.songTimeSec, audioT);
               } else {
                 sim.songTimeSec += dt;
@@ -800,11 +845,54 @@ export function GameCanvas({
       ctx.imageSmoothingEnabled = !curSkin.canvas.pixelateCanvas;
       ctx.clearRect(0, 0, viewW, viewH);
 
+      const imgEl = backdropImgRef.current;
+      if (imgEl && curSkin.ui.backdropMode === 'image' && curSkin.ui.backdropUrl) {
+        const imgMotion =
+          curSkin.ui.backdropImageMotion ??
+          (dynFrame.enabled ? 'ken-burns' : 'none');
+        const t = nowMs / 1000;
+        let tx = 0;
+        let ty = 0;
+        let sc = 1.08;
+        let rot = 0;
+        let brightness = 1.0;
+        let saturate = 1.0;
+
+        if (imgMotion === 'ken-burns') {
+          sc = 1.11 + Math.sin(t * 0.22) * 0.05 + sim.beatPulse * 0.015;
+          tx = Math.sin(t * 0.17) * 2.2;
+          ty = Math.cos(t * 0.13) * 1.6;
+        } else if (imgMotion === 'parallax-drift') {
+          sc = 1.12 + sim.beatPulse * 0.02;
+          tx = Math.sin(t * 0.45) * 3.0;
+          ty = Math.cos(t * 0.34) * 2.1;
+          rot = Math.sin(t * 0.28) * 1.1;
+        } else if (imgMotion === 'beat-zoom') {
+          const pulseBoost = sim.beatPulse * (0.045 + dynFrame.pulseIntensity * 0.03);
+          sc = 1.08 + pulseBoost;
+          tx = Math.sin(t * 0.35) * 1.1;
+          ty = Math.cos(t * 0.27) * 1.1;
+          brightness = 1.0 + sim.beatPulse * 0.14;
+          saturate = 1.0 + sim.beatPulse * 0.22;
+        } else if (imgMotion === 'breathing-pan') {
+          sc = 1.09 + Math.sin(t * 0.65) * 0.035 + sim.beatPulse * 0.012;
+          tx = 0;
+          ty = Math.sin(t * 0.4) * 2.2;
+          brightness = 0.98 + (Math.sin(t * 0.65) + 1) * 0.04;
+        }
+
+        imgEl.style.transform = `translate3d(${tx.toFixed(2)}%, ${ty.toFixed(2)}%, 0) scale(${sc.toFixed(4)}) rotate(${rot.toFixed(2)}deg)`;
+        imgEl.style.filter =
+          brightness !== 1.0 || saturate !== 1.0
+            ? `brightness(${brightness.toFixed(2)}) saturate(${saturate.toFixed(2)})`
+            : 'none';
+      }
+
       // 1. Procedural or Dynamic Segmented Backdrop
       if (curSkin.ui.backdropMode !== 'image' || dynFrame.enabled) {
         if (curSkin.ui.backdropMode === 'image' && dynFrame.enabled) {
           ctx.save();
-          ctx.globalAlpha = 0.72;
+          ctx.globalAlpha = 0.32;
           drawProceduralBackdrop(ctx, viewW, viewH, curSkin, nowMs / 1000, sim.beatPulse, dynFrame);
           ctx.restore();
         } else {
@@ -1165,10 +1253,11 @@ export function GameCanvas({
     >
       {skin.ui.backdropMode === 'image' && skin.ui.backdropUrl ? (
         <img
+          ref={backdropImgRef}
           src={skin.ui.backdropUrl}
           alt={`${skin.name} 背景`}
           referrerPolicy="no-referrer"
-          className="skin-backdrop-img absolute inset-0 w-full h-full object-cover scale-[1.08] pointer-events-none select-none transition-opacity duration-300"
+          className="skin-backdrop-img absolute inset-0 w-full h-full object-cover scale-[1.08] pointer-events-none select-none will-change-transform"
         />
       ) : null}
       <div

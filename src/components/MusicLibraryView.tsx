@@ -1,8 +1,11 @@
 import { useMemo, useRef, useState } from 'react';
 import {
+  Award,
   Check,
+  CheckCircle2,
   Download,
   Edit3,
+  Flame,
   Folder,
   FolderPlus,
   GitBranch,
@@ -12,12 +15,16 @@ import {
   Plus,
   Sparkles,
   Tag,
+  ThumbsDown,
+  ThumbsUp,
   Trash2,
+  Trophy,
   Upload,
   Wand2,
   X,
 } from 'lucide-react';
 import { analyzeAudioBuffer } from '../game/audioAnalyzer';
+import { ACHIEVEMENT_CATALOG } from '../game/engagement';
 import {
   classifyMusicLightweight,
   createRemixStage,
@@ -25,12 +32,14 @@ import {
   MUSIC_CATEGORY_MAP,
   REMIX_STYLES,
 } from '../game/musicTaxonomy';
+import { sortStagesNewestFirst } from '../game/preferenceUtils';
 import { generateProportionalChart } from '../game/rhythmGenerator';
 import { SAMPLE_SKIN_PACKS, type GameSkinPack } from '../game/skinEngine';
 import { VISUAL_THEME_LIST } from '../game/themes';
 import type {
   MusicCategoryId,
   MusicFolder,
+  PlayerProgress,
   RatioScalePreset,
   RemixStyleId,
   StageConfig,
@@ -44,6 +53,7 @@ interface MusicLibraryViewProps {
   skin: GameSkinPack;
   customSkins: GameSkinPack[];
   folders: MusicFolder[];
+  playerProgress: PlayerProgress;
   defaultRatioScale: RatioScalePreset;
   sessionGeminiKey: string;
   onSelectAndPlay: (stage: StageConfig) => void;
@@ -57,6 +67,7 @@ interface MusicLibraryViewProps {
   ) => void;
   onRenameTrack: (stageId: string, newTitle: string) => void;
   onToggleFavorite: (stageId: string) => void;
+  onSetTrackFeedback: (stage: StageConfig, feedback: 'like' | 'dislike' | null) => void;
   onUpdateTrackCategory: (
     stageId: string,
     category: MusicCategoryId,
@@ -71,6 +82,7 @@ interface MusicLibraryViewProps {
   onExportTrackAudio: (stage: StageConfig) => Promise<void>;
   onDeleteTrack: (stageId: string) => void;
   onGoToAiComposer: () => void;
+  onOpenScoreHistory: () => void;
 }
 
 type LibraryFilter =
@@ -86,6 +98,7 @@ export function MusicLibraryView({
   skin,
   customSkins,
   folders,
+  playerProgress,
   defaultRatioScale,
   sessionGeminiKey,
   onSelectAndPlay,
@@ -93,6 +106,7 @@ export function MusicLibraryView({
   onImportTrack,
   onRenameTrack,
   onToggleFavorite,
+  onSetTrackFeedback,
   onUpdateTrackCategory,
   onUpdateTrackDefaultSkin,
   onToggleTrackFolder,
@@ -102,6 +116,7 @@ export function MusicLibraryView({
   onExportTrackAudio,
   onDeleteTrack,
   onGoToAiComposer,
+  onOpenScoreHistory,
 }: MusicLibraryViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [filter, setFilter] = useState<LibraryFilter>({ type: 'all' });
@@ -130,7 +145,7 @@ export function MusicLibraryView({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const filteredStages = useMemo(() => {
-    return stages.filter((st) => {
+    const matched = stages.filter((st) => {
       if (filter.type === 'all') return true;
       if (filter.type === 'favorites') return Boolean(st.favorite);
       if (filter.type === 'remixes') return Boolean(st.remixOfId);
@@ -138,6 +153,7 @@ export function MusicLibraryView({
       if (filter.type === 'category') return st.category === filter.category;
       return true;
     });
+    return sortStagesNewestFirst(matched);
   }, [stages, filter]);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -839,6 +855,50 @@ export function MusicLibraryView({
 
                     <button
                       type="button"
+                      data-testid={`like-btn-${stage.id}`}
+                      title="喜欢此曲，同步更新 AI 音乐偏好"
+                      onClick={() => {
+                        const next = stage.feedback === 'like' ? null : 'like';
+                        onSetTrackFeedback(stage, next);
+                        if (next === 'like') {
+                          setStatusMessage(`已标记喜欢「${stage.title}」，AI 将在后台更新你的音乐偏好。`);
+                        }
+                      }}
+                      className="skin-btn h-8 px-2 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      style={{
+                        backgroundColor: stage.feedback === 'like' ? 'rgba(16, 185, 129, 0.16)' : 'transparent',
+                        borderColor: stage.feedback === 'like' ? '#10b981' : skin.ui.borderColor,
+                        color: stage.feedback === 'like' ? '#34d399' : skin.ui.textMuted,
+                      }}
+                    >
+                      <ThumbsUp className="w-3.5 h-3.5" />
+                      <span>喜欢</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid={`dislike-btn-${stage.id}`}
+                      title="不喜欢此曲，同步避开相似元素"
+                      onClick={() => {
+                        const next = stage.feedback === 'dislike' ? null : 'dislike';
+                        onSetTrackFeedback(stage, next);
+                        if (next === 'dislike') {
+                          setStatusMessage(`已标记不喜欢「${stage.title}」，AI 将在后台更新偏好避雷。`);
+                        }
+                      }}
+                      className="skin-btn h-8 px-2 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      style={{
+                        backgroundColor: stage.feedback === 'dislike' ? 'rgba(244, 63, 94, 0.16)' : 'transparent',
+                        borderColor: stage.feedback === 'dislike' ? '#f43f5e' : skin.ui.borderColor,
+                        color: stage.feedback === 'dislike' ? '#fb7185' : skin.ui.textMuted,
+                      }}
+                    >
+                      <ThumbsDown className="w-3.5 h-3.5" />
+                      <span>不喜欢</span>
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={() => {
                         setEditingId(stage.id);
                         setEditingTitle(stage.title);
@@ -1043,6 +1103,76 @@ export function MusicLibraryView({
               );
             })
           )}
+        </section>
+
+        {/* Moved Achievement System into Music Library */}
+        <section className="skin-panel p-4 space-y-3" data-testid="library-achievements-section">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Award className="w-5 h-5" style={{ color: skin.ui.accentHex }} />
+              <div>
+                <h2
+                  className="font-display text-base font-extrabold"
+                  style={{ color: skin.ui.textPrimary }}
+                >
+                  节奏成就与生涯 ({playerProgress.unlockedAchievements.length}/{ACHIEVEMENT_CATALOG.length})
+                </h2>
+                <p className="text-[11px]" style={{ color: skin.ui.textMuted }}>
+                  累计演奏 {playerProgress.totalPlays} 局 · 连续打卡 {playerProgress.dailyStreak} 天 · 狂热 FEVER {playerProgress.totalFeversTriggered} 次
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={onOpenScoreHistory}
+              className="skin-btn h-9 px-3 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              style={{
+                backgroundColor: skin.ui.surfaceAltBg,
+                borderColor: skin.ui.borderColor,
+                color: skin.ui.textPrimary,
+              }}
+            >
+              <Trophy className="w-3.5 h-3.5" style={{ color: skin.ui.accentHex }} />
+              <span>历史战绩</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {ACHIEVEMENT_CATALOG.map((ach) => {
+              const unlocked = playerProgress.unlockedAchievements.includes(ach.id);
+              return (
+                <div
+                  key={ach.id}
+                  className="skin-card p-2.5 flex items-start gap-2.5"
+                  style={{
+                    backgroundColor: skin.ui.surfaceAltBg,
+                    borderColor: unlocked ? skin.ui.accentHex : skin.ui.borderColor,
+                    opacity: unlocked ? 1 : 0.62,
+                  }}
+                >
+                  <div
+                    className="w-7 h-7 shrink-0 flex items-center justify-center"
+                    style={{
+                      borderRadius: `${Math.min(8, skin.ui.borderRadiusPx)}px`,
+                      backgroundColor: unlocked ? skin.ui.accentHex : 'rgba(148,163,184,0.16)',
+                      color: unlocked ? skin.ui.accentTextHex : skin.ui.textMuted,
+                    }}
+                  >
+                    {unlocked ? <CheckCircle2 className="w-4 h-4" /> : <Flame className="w-4 h-4" />}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold" style={{ color: skin.ui.textPrimary }}>
+                      {ach.title}
+                    </div>
+                    <div className="text-[11px]" style={{ color: skin.ui.textMuted }}>
+                      {ach.description}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </section>
       </div>
     </div>

@@ -39,6 +39,11 @@ const ALLOWED_GEMINI_SKIN_MODELS = new Set([
   'gemini-4-neon',
 ]);
 
+const ALLOWED_GEMINI_IMAGE_MODELS = new Set([
+  'gemini-nano-banana-2.1',
+  'gemini-3.1-flash-image',
+]);
+
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 function isPlaceholderKey(val: string | undefined): boolean {
@@ -469,6 +474,7 @@ async function startServer() {
       durationSec?: number;
       bpmHint?: number;
       withLyrics?: boolean;
+      userPreference?: string;
     };
     const prompt = typeof body?.prompt === 'string' ? body.prompt.trim().slice(0, 1200) : '';
     if (!prompt) {
@@ -485,13 +491,16 @@ async function startServer() {
     const durationSec = Math.max(30, Math.min(240, Math.round(Number(body?.durationSec || 90))));
     const bpmHint = Math.max(70, Math.min(180, Math.round(Number(body?.bpmHint || 120))));
     const withLyrics = Boolean(body?.withLyrics);
+    const userPref = typeof body?.userPreference === 'string' ? body.userPreference.trim().slice(0, 400) : '';
     const model = 'gemini-3.1-flash-lite';
 
     try {
       const ai = createBetaGenAiClient(apiKey);
       const response = await ai.models.generateContent({
         model,
-        contents: `Expand and polish this rhythm game music prompt for Google Lyria 3.5 (~${durationSec}s, around ${bpmHint} BPM): "${prompt}"`,
+        contents:
+          `Expand and polish this rhythm game music prompt for Google Lyria 3.5 (~${durationSec}s, around ${bpmHint} BPM): "${prompt}"` +
+          (userPref ? `\nRespect user's saved musical preference profile: ${userPref}` : ''),
         config: {
           systemInstruction: `You are a Google Lyria 3.5 music prompt engineer for a 4-lane piano tiles rhythm game. Enhance the user's idea into a vivid, musically specific prompt with instrumentation, tempo/BPM, rhythmic groove, mood transitions, and structure for ~${durationSec}s. ${
             withLyrics
@@ -767,7 +776,88 @@ async function startServer() {
     }
   });
 
-  // 3. Dynamic External AI Frontend Skin Generator (supports segmented audio+feature hybrid analysis)
+  // 2b. Asynchronous AI User Preference Updater (uses gemini-3.1-flash-lite on Like/Dislike)
+  app.post('/api/ai/update-preference', async (req: Request, res: Response) => {
+    const body = req.body as {
+      currentPreference?: {
+        summary?: string;
+        likedKeywords?: string[];
+        dislikedKeywords?: string[];
+      };
+      trackTitle?: string;
+      trackPrompt?: string;
+      trackCategory?: string;
+      trackBpm?: number;
+      feedback?: 'like' | 'dislike';
+      likedTracksSample?: string[];
+      dislikedTracksSample?: string[];
+    };
+
+    const feedback = body?.feedback === 'dislike' ? 'dislike' : 'like';
+    const trackTitle = typeof body?.trackTitle === 'string' ? body.trackTitle.trim().slice(0, 80) : '未命名曲目';
+    const { key: apiKey } = resolveRequestApiKey(req);
+    if (!apiKey) {
+      res.status(503).json({
+        error: '未配置 Gemini API Key，无法更新用户偏好档案。',
+        code: 'API_KEY_MISSING',
+      });
+      return;
+    }
+
+    const model = 'gemini-3.1-flash-lite';
+    const promptLines = [
+      `Player clicked "${feedback.toUpperCase()}" on track: "${trackTitle}"`,
+      body?.trackCategory ? `Category: ${String(body.trackCategory).slice(0, 40)}` : '',
+      typeof body?.trackBpm === 'number' ? `Tempo: ${Math.round(body.trackBpm)} BPM` : '',
+      body?.trackPrompt ? `Track Prompt/Description: ${String(body.trackPrompt).slice(0, 320)}` : '',
+      body?.currentPreference?.summary
+        ? `Existing Preference Summary: ${String(body.currentPreference.summary).slice(0, 400)}`
+        : 'Existing Preference Summary: (empty)',
+      Array.isArray(body?.likedTracksSample) && body.likedTracksSample.length > 0
+        ? `Recent Liked Tracks: ${body.likedTracksSample.slice(0, 8).join(', ')}`
+        : '',
+      Array.isArray(body?.dislikedTracksSample) && body.dislikedTracksSample.length > 0
+        ? `Recent Disliked Tracks: ${body.dislikedTracksSample.slice(0, 8).join(', ')}`
+        : '',
+    ].filter(Boolean);
+
+    try {
+      const ai = createBetaGenAiClient(apiKey);
+      const response = await ai.models.generateContent({
+        model,
+        contents: promptLines.join('\n'),
+        config: {
+          systemInstruction:
+            'You maintain a concise, actionable musical taste profile for a rhythm-game player so future AI music generation matches their tastes. Synthesize the new like/dislike feedback with any existing preference summary. Output ONLY valid JSON: {"summary":"Concise Chinese summary <=180 chars describing preferred genres, instruments, tempo/BPM range, mood, and elements to avoid","likedKeywords":["3-8 short Chinese/English tags"],"dislikedKeywords":["0-6 short tags to avoid"]}',
+          responseMimeType: 'application/json',
+          temperature: 0.45,
+        },
+      });
+      const parsed = extractJsonObjectText(response.text || '{}');
+      const summary =
+        typeof parsed.summary === 'string' && parsed.summary.trim()
+          ? parsed.summary.trim().slice(0, 500)
+          : body?.currentPreference?.summary || '';
+      const likedKeywords = Array.isArray(parsed.likedKeywords)
+        ? parsed.likedKeywords.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 12)
+        : body?.currentPreference?.likedKeywords ?? [];
+      const dislikedKeywords = Array.isArray(parsed.dislikedKeywords)
+        ? parsed.dislikedKeywords.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 10)
+        : body?.currentPreference?.dislikedKeywords ?? [];
+
+      res.json({
+        summary,
+        likedKeywords,
+        dislikedKeywords,
+        model,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '用户偏好更新失败';
+      res.status(502).json({ error: `用户偏好模型更新失败：${msg}`, code: 'PREFERENCE_UPDATE_ERROR' });
+    }
+  });
+
+  // 3. Dynamic External AI Frontend Skin Generator (supports 2nd-pass refinement & reference images)
   app.post('/api/ai/generate-skin', async (req: Request, res: Response) => {
     const body = req.body as {
       prompt?: string;
@@ -777,6 +867,8 @@ async function startServer() {
       openaiModel?: string;
       audioBase64?: string;
       audioMimeType?: string;
+      baseSkin?: Record<string, unknown>;
+      referenceImages?: Array<{ mimeType?: string; dataBase64?: string }>;
       musicMeta?: {
         title?: string;
         bpm?: number;
@@ -793,9 +885,25 @@ async function startServer() {
     };
 
     const userPrompt = typeof body?.prompt === 'string' ? body.prompt.trim().slice(0, 700) : '';
+    const refImages = Array.isArray(body?.referenceImages)
+      ? body.referenceImages
+          .slice(0, 2)
+          .filter(
+            (img): img is { mimeType: string; dataBase64: string } =>
+              Boolean(
+                img &&
+                  typeof img.mimeType === 'string' &&
+                  ALLOWED_IMAGE_MIMES.has(img.mimeType.trim().toLowerCase()) &&
+                  typeof img.dataBase64 === 'string' &&
+                  img.dataBase64.trim().length > 16 &&
+                  img.dataBase64.length <= 3_500_000,
+              ),
+          )
+      : [];
+    const hasBaseSkin = Boolean(body?.baseSkin && typeof body.baseSkin === 'object');
     const hasMusicContext = Boolean(body?.musicMeta || (typeof body?.audioBase64 === 'string' && body.audioBase64));
-    if (!userPrompt && !hasMusicContext) {
-      res.status(400).json({ error: '请输入您想要的界面与方块风格描述。', code: 'INVALID_PROMPT' });
+    if (!userPrompt && !hasMusicContext && refImages.length === 0) {
+      res.status(400).json({ error: '请输入您想要的界面与方块风格描述或上传参考图片。', code: 'INVALID_PROMPT' });
       return;
     }
 
@@ -816,10 +924,28 @@ async function startServer() {
       }
     }
 
-    const designRequestText =
-      `Design a bold, structurally distinct GameSkinPack JSON with segmented dynamicEffects for: "${userPrompt || 'the analyzed music track'}". ` +
-      `Transform tile geometry, textures, particle shapes, judgment line style, typography, border radius, shadows, scanlines, procedural backdrop, AND dynamic opacity breathing & background motion across calm/groove/chorus/drop sections.` +
-      (contextLines.length > 0 ? `\n\nMusic Analysis Context:\n${contextLines.join('\n')}` : '');
+    let baseSkinSnippet = '';
+    if (hasBaseSkin && body.baseSkin) {
+      try {
+        const clone = JSON.parse(JSON.stringify(body.baseSkin)) as { ui?: { backdropUrl?: string } };
+        if (clone.ui?.backdropUrl?.startsWith('data:image/')) {
+          clone.ui.backdropUrl = undefined;
+        }
+        baseSkinSnippet = JSON.stringify(clone).slice(0, 6000);
+      } catch {
+        baseSkinSnippet = '';
+      }
+    }
+
+    const designRequestText = hasBaseSkin && baseSkinSnippet
+      ? `SECOND-PASS REFINEMENT: You are modifying an EXISTING GameSkinPack JSON based on the user's follow-up adjustment instructions: "${userPrompt || 'Polish colors and dynamic contrast'}". Preserve existing structural fields, name/style continuity, and color harmony unless the adjustment explicitly asks to change them.\n${
+          refImages.length > 0 ? 'Also harmonize colors, lighting mood, texture, and typography with the attached reference image(s).\n' : ''
+        }\nExisting Skin JSON:\n${baseSkinSnippet}` +
+        (contextLines.length > 0 ? `\n\nMusic Analysis Context:\n${contextLines.join('\n')}` : '')
+      : `Design a bold, structurally distinct GameSkinPack JSON with segmented dynamicEffects for: "${userPrompt || 'the provided reference image & music track'}". ` +
+        `${refImages.length > 0 ? 'Study the attached reference image(s) carefully — extract their dominant color palette, lighting contrast, texture mood, and aesthetic genre to craft this rhythm-game skin! ' : ''}` +
+        `Transform tile geometry, textures, particle shapes, judgment line style, typography, border radius, shadows, scanlines, procedural backdrop, AND dynamic opacity breathing & background motion across calm/groove/chorus/drop sections.` +
+        (contextLines.length > 0 ? `\n\nMusic Analysis Context:\n${contextLines.join('\n')}` : '');
 
     const provider: 'gemini' | 'openai' = body?.provider === 'openai' ? 'openai' : 'gemini';
 
@@ -853,8 +979,20 @@ async function startServer() {
         : `${urlCheck.baseUrl}/chat/completions`;
 
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 45_000);
+      req.on('close', () => controller.abort());
+      const timer = setTimeout(() => controller.abort(), 50_000);
       try {
+        const openAiUserContent =
+          refImages.length > 0
+            ? [
+                { type: 'text', text: designRequestText },
+                ...refImages.map((img) => ({
+                  type: 'image_url',
+                  image_url: { url: `data:${img.mimeType.trim()};base64,${img.dataBase64.trim()}` },
+                })),
+              ]
+            : designRequestText;
+
         const upstream = await fetch(endpoint, {
           method: 'POST',
           signal: controller.signal,
@@ -864,11 +1002,11 @@ async function startServer() {
           },
           body: JSON.stringify({
             model: openaiModel,
-            temperature: 0.9,
+            temperature: hasBaseSkin ? 0.65 : 0.9,
             response_format: { type: 'json_object' },
             messages: [
               { role: 'system', content: SKIN_JSON_SYSTEM_PROMPT },
-              { role: 'user', content: designRequestText },
+              { role: 'user', content: openAiUserContent },
             ],
           }),
         });
@@ -911,6 +1049,7 @@ async function startServer() {
         });
         return;
       } catch (err: unknown) {
+        if (res.headersSent) return;
         const msg = err instanceof Error ? err.message : '请求失败';
         res.status(502).json({
           error: `调用 OpenAI 兼容接口失败：${msg}`,
@@ -940,6 +1079,14 @@ async function startServer() {
     const userParts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [
       { text: designRequestText },
     ];
+    for (const img of refImages) {
+      userParts.push({
+        inlineData: {
+          mimeType: img.mimeType.trim().toLowerCase(),
+          data: img.dataBase64.trim(),
+        },
+      });
+    }
     if (typeof body?.audioBase64 === 'string' && body.audioBase64.trim() && body.audioBase64.length <= 6_000_000) {
       userParts.push({
         inlineData: {
@@ -957,7 +1104,7 @@ async function startServer() {
         config: {
           systemInstruction: SKIN_JSON_SYSTEM_PROMPT,
           responseMimeType: 'application/json',
-          temperature: 0.9,
+          temperature: hasBaseSkin ? 0.65 : 0.9,
         },
       });
 
@@ -980,6 +1127,7 @@ async function startServer() {
         keySource,
       });
     } catch (err: unknown) {
+      if (res.headersSent) return;
       const errorObj = err as { status?: number; message?: string };
       const status = typeof errorObj?.status === 'number' ? errorObj.status : 500;
       const message = errorObj?.message || 'Gemini 风格生成失败';
@@ -987,6 +1135,149 @@ async function startServer() {
         error: `Gemini 动态风格生成失败：${message}`,
         code: 'GEMINI_SKIN_ERROR',
       });
+    }
+  });
+
+  // 3b. Opt-in AI Backdrop Image Generator (Nano Banana 2.1 / Gemini 3.1 Flash Image)
+  app.post('/api/ai/generate-backdrop-image', async (req: Request, res: Response) => {
+    const body = req.body as {
+      prompt?: string;
+      skinName?: string;
+      styleTag?: string;
+      palette?: string[];
+      model?: string;
+      referenceImages?: Array<{ mimeType?: string; dataBase64?: string }>;
+    };
+
+    const rawPrompt = typeof body?.prompt === 'string' ? body.prompt.trim().slice(0, 600) : '';
+    const refImages = Array.isArray(body?.referenceImages)
+      ? body.referenceImages
+          .slice(0, 2)
+          .filter(
+            (img): img is { mimeType: string; dataBase64: string } =>
+              Boolean(
+                img &&
+                  typeof img.mimeType === 'string' &&
+                  ALLOWED_IMAGE_MIMES.has(img.mimeType.trim().toLowerCase()) &&
+                  typeof img.dataBase64 === 'string' &&
+                  img.dataBase64.trim().length > 16 &&
+                  img.dataBase64.length <= 3_500_000,
+              ),
+          )
+      : [];
+
+    if (!rawPrompt && refImages.length === 0) {
+      res.status(400).json({ error: '请提供背景图像创作描述或参考图。', code: 'INVALID_PROMPT' });
+      return;
+    }
+
+    const { key: apiKey } = resolveRequestApiKey(req);
+    if (!apiKey) {
+      res.status(503).json({
+        error: '生图模型需要有效的 Gemini API Key，请先在设置中配置。',
+        code: 'API_KEY_MISSING',
+      });
+      return;
+    }
+
+    const model =
+      typeof body?.model === 'string' && ALLOWED_GEMINI_IMAGE_MODELS.has(body.model)
+        ? body.model
+        : 'gemini-nano-banana-2.1';
+
+    const paletteText = Array.isArray(body?.palette) && body.palette.length > 0
+      ? `Color palette harmony: ${body.palette.slice(0, 4).join(', ')}. `
+      : '';
+    const backdropPrompt =
+      `Atmospheric vertical 9:16 mobile rhythm-game background wallpaper art for theme "${body?.skinName || 'Rhythm Tiles'}" (${body?.styleTag || 'music visual'}). ` +
+      `${paletteText}Visual concept: ${rawPrompt || 'Match reference aesthetic'}. ` +
+      `Cohesive ambient lighting, dreamy depth, subtle center calm so 4 vertical piano lanes remain readable over it. NO text, NO logos, NO UI buttons, NO watermarks.`;
+
+    const inputItems: Array<
+      | { type: 'text'; text: string }
+      | { type: 'image'; data: string; mime_type: string }
+    > = [{ type: 'text', text: backdropPrompt }];
+
+    for (const img of refImages) {
+      inputItems.push({
+        type: 'image',
+        data: img.dataBase64.trim(),
+        mime_type: img.mimeType.trim().toLowerCase(),
+      });
+    }
+
+    const controller = new AbortController();
+    req.on('close', () => controller.abort());
+    const timer = setTimeout(() => controller.abort(), 75_000);
+
+    try {
+      const upstream = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+          'Api-Revision': '2026-05-20',
+          'User-Agent': 'aistudio-build',
+        },
+        body: JSON.stringify({
+          model,
+          input: inputItems,
+          response_format: {
+            type: 'image',
+            aspect_ratio: '9:16',
+            image_size: '1K',
+          },
+        }),
+      });
+
+      const rawText = await upstream.text();
+      if (!upstream.ok) {
+        let msg = `生图接口返回异常 (${upstream.status})`;
+        try {
+          const parsedErr = JSON.parse(rawText) as { error?: { message?: string } };
+          if (parsedErr?.error?.message) msg = parsedErr.error.message;
+        } catch {
+          // ignore
+        }
+        res.status(upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502).json({
+          error: `AI 背景生图失败：${msg}`,
+          code: 'IMAGE_GEN_ERROR',
+        });
+        return;
+      }
+
+      const data = JSON.parse(rawText) as {
+        output_image?: { data?: string; mime_type?: string; mimeType?: string };
+        outputs?: Array<{ type?: string; data?: string; mime_type?: string; mimeType?: string }>;
+      };
+      let outData = data.output_image?.data;
+      let outMime = data.output_image?.mime_type || data.output_image?.mimeType || 'image/png';
+      if (!outData && Array.isArray(data.outputs)) {
+        for (const item of data.outputs) {
+          if (item?.type === 'image' && item?.data) {
+            outData = item.data;
+            outMime = item.mime_type || item.mimeType || 'image/png';
+            break;
+          }
+        }
+      }
+      if (!outData) {
+        res.status(502).json({ error: '生图模型未返回图像数据，请重试。', code: 'EMPTY_IMAGE' });
+        return;
+      }
+
+      res.json({
+        imageBase64: outData,
+        mimeType: outMime,
+        model,
+      });
+    } catch (err: unknown) {
+      if (res.headersSent) return;
+      const msg = err instanceof Error ? err.message : '请求失败';
+      res.status(502).json({ error: `AI 背景生图失败：${msg}`, code: 'IMAGE_GEN_FAILED' });
+    } finally {
+      clearTimeout(timer);
     }
   });
 

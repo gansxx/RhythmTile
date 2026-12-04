@@ -4,7 +4,8 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AiWorkshopView } from './components/AiWorkshopView';
+import { AlertTriangle, CheckCircle2, Loader2, Music2, Play, X } from 'lucide-react';
+import { AiWorkshopView, type StartBgMusicRequest } from './components/AiWorkshopView';
 import { BottomNavBar } from './components/BottomNavBar';
 import { GameCanvas } from './components/GameCanvas';
 import type { HudBridgeRef } from './components/GameCanvas';
@@ -20,7 +21,10 @@ import {
   LiveChunkOnsetDetector,
   parsePcmSampleRateFromMime,
 } from './game/arcadeRealtimeEngine';
-import { generateRandomAiMusicIdea } from './game/aiPromptLibrary';
+import {
+  generateRandomAiMusicIdea,
+  resolveLyriaModelForDuration,
+} from './game/aiPromptLibrary';
 import { analyzeAudioBuffer } from './game/audioAnalyzer';
 import {
   evaluateRunProgress,
@@ -35,6 +39,7 @@ import {
   pickRandomStagesFromAll,
   resolveEndlessPlaylist,
 } from './game/playlistUtils';
+import { applyUserPreferenceToPrompt } from './game/preferenceUtils';
 import { generateProportionalChart } from './game/rhythmGenerator';
 import {
   advanceAfterRogueStageClear,
@@ -49,6 +54,7 @@ import {
   applySkinCssVariables,
   buildSkinFromVisualTheme,
   SAMPLE_SKIN_PACKS,
+  sanitizeGameSkinPack,
   type GameSkinPack,
 } from './game/skinEngine';
 import {
@@ -64,6 +70,7 @@ import type {
   AppTabId,
   ArcadeSubMode,
   ArcadeTimedDurationSec,
+  BackgroundMusicJob,
   EndlessRotationOrder,
   EndlessRotationSource,
   GamePhase,
@@ -76,6 +83,7 @@ import type {
   ScoreRecord,
   StageConfig,
   ThemeId,
+  UserMusicPreference,
 } from './game/types';
 import {
   classifyMusicWithDecisionModel,
@@ -83,13 +91,17 @@ import {
   fetchBackendHealth,
   generateAiSkinPack,
   generateRogueStyleIdea,
+  generateSkinBackdropImage,
   getAndroidKeyStatus,
   getAndroidOpenAiKeyStatus,
+  isAbortError,
   requestLyriaMusic,
+  updateUserMusicPreference,
   type AndroidKeyStatus,
   type RealtimeMusicSessionHandle,
 } from './utils/androidBridge';
 import { audioPlayer } from './utils/audioPlayer';
+import { logAppError } from './utils/errorLogger';
 import {
   appendScoreRecord,
   clearScoreRecords,
@@ -97,6 +109,7 @@ import {
   getPersistedCustomTrack,
   loadActiveSkinId,
   loadAiProviderPrefs,
+  loadAllSkinBackdropImages,
   loadBestScores,
   loadCustomSkins,
   loadMusicFolders,
@@ -105,6 +118,7 @@ import {
   loadRogueBestDepth,
   loadScoreRecords,
   loadTrackMetaOverrides,
+  loadUserMusicPreference,
   saveActiveSkinId,
   saveAiProviderPrefs,
   saveBestScore,
@@ -113,7 +127,9 @@ import {
   savePersistedCustomTrack,
   savePlayerProgress,
   saveRogueBestDepth,
+  saveSkinBackdropImage,
   saveTrackMetaOverrides,
+  saveUserMusicPreference,
   triggerFileDownload,
   updatePersistedCustomTrackMeta,
   type TrackMetaOverride,
@@ -169,6 +185,7 @@ function enrichBuiltinStage(
     ...stage,
     title: ov?.title || stage.title,
     favorite: ov?.favorite ?? stage.favorite ?? false,
+    feedback: ov?.feedback ?? stage.feedback ?? null,
     folderIds: ov?.folderIds ?? stage.folderIds ?? [],
     defaultSkinId: ov?.defaultSkinId !== undefined ? ov.defaultSkinId : stage.defaultSkinId,
     category: ov?.category ?? stage.category ?? autoCat.category,
@@ -227,6 +244,16 @@ export default function App() {
   const [rogueGeneratingBranch, setRogueGeneratingBranch] = useState<boolean>(false);
   const [rogueBranchNote, setRogueBranchNote] = useState<string | null>(null);
   const [rogueBranchError, setRogueBranchError] = useState<string | null>(null);
+  const [rogueBranchSlow, setRogueBranchSlow] = useState<boolean>(false);
+  const rogueAbortRef = useRef<AbortController | null>(null);
+
+  // User Music Preference & Background Async Music Jobs (#2, #3, #10, #12)
+  const [userMusicPreference, setUserMusicPreference] = useState<UserMusicPreference>(() =>
+    loadUserMusicPreference(),
+  );
+  const [preferenceSyncing, setPreferenceSyncing] = useState<boolean>(false);
+  const [backgroundMusicJobs, setBackgroundMusicJobs] = useState<BackgroundMusicJob[]>([]);
+  const bgJobAbortMapRef = useRef<Map<string, AbortController>>(new Map());
 
   // Arcade RealTime Mode state
   const [arcadeSubMode, setArcadeSubMode] = useState<ArcadeSubMode>('survival');
@@ -329,6 +356,58 @@ export default function App() {
       setEnvGeminiName(info.envKeyName);
     });
   }, []);
+
+  // Hydrate IndexedDB backdrop images for custom skins on startup (#5)
+  useEffect(() => {
+    let cancelled = false;
+    void loadAllSkinBackdropImages().then((bgMap) => {
+      if (cancelled || Object.keys(bgMap).length === 0) return;
+      setCustomSkins((prev) =>
+        prev.map((skin) => {
+          const assetId = skin.ui.backdropImageAssetId;
+          if (assetId && bgMap[assetId]?.dataUrl && !skin.ui.backdropUrl) {
+            return {
+              ...skin,
+              ui: {
+                ...skin.ui,
+                backdropMode: 'image',
+                backdropUrl: bgMap[assetId].dataUrl,
+              },
+            };
+          }
+          return skin;
+        }),
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Tick elapsed seconds on active background AI music jobs
+  useEffect(() => {
+    const hasRunning = backgroundMusicJobs.some(
+      (j) => j.status === 'generating' || j.status === 'decoding' || j.status === 'skinning',
+    );
+    if (!hasRunning) return;
+    const timer = setInterval(() => {
+      const now = Date.now();
+      setBackgroundMusicJobs((prev) =>
+        prev.map((job) => {
+          if (job.status !== 'generating' && job.status !== 'decoding' && job.status !== 'skinning') {
+            return job;
+          }
+          const elapsed = Math.max(0, Math.floor((now - job.startedAt) / 1000));
+          return {
+            ...job,
+            elapsedSec: elapsed,
+            isSlow: job.isSlow || elapsed >= 12,
+          };
+        }),
+      );
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [backgroundMusicJobs]);
 
   // Restore offline-persisted custom, Lyria, Arcade, and Remix tracks from IndexedDB
   useEffect(() => {
@@ -487,6 +566,7 @@ export default function App() {
     ) => {
       if (!targetStage.chart) return;
       cleanupArcadeRealtime();
+      audioPlayer.stopTrack();
 
       if (document.activeElement instanceof HTMLElement) {
         document.activeElement.blur();
@@ -827,6 +907,7 @@ export default function App() {
         ...customStage,
         stageNumber: stages.length + 1,
         persistedOffline: true,
+        createdAt: customStage.createdAt ?? Date.now(),
       };
 
       void savePersistedCustomTrack(persistedStage, safeBytes, mimeType);
@@ -989,6 +1070,7 @@ export default function App() {
             ...prev[stageId],
             ...(patch.title !== undefined ? { title: patch.title } : {}),
             ...(patch.favorite !== undefined ? { favorite: patch.favorite } : {}),
+            ...(patch.feedback !== undefined ? { feedback: patch.feedback } : {}),
             ...(patch.folderIds !== undefined ? { folderIds: patch.folderIds } : {}),
             ...(patch.defaultSkinId !== undefined ? { defaultSkinId: patch.defaultSkinId } : {}),
             ...(patch.category !== undefined ? { category: patch.category } : {}),
@@ -1021,6 +1103,90 @@ export default function App() {
       persistMetaPatch(stageId, { favorite: !target.favorite });
     },
     [stages, persistMetaPatch],
+  );
+
+  const handleSaveUserMusicPreference = useCallback((nextPref: UserMusicPreference) => {
+    const normalized = saveUserMusicPreference(nextPref);
+    setUserMusicPreference(normalized);
+  }, []);
+
+  const handleSetTrackFeedback = useCallback(
+    (stage: StageConfig, feedback: 'like' | 'dislike' | null) => {
+      persistMetaPatch(stage.id, { feedback });
+      if (!feedback) return;
+
+      const likedSample = stages
+        .filter((s) => (s.id === stage.id ? feedback === 'like' : s.feedback === 'like'))
+        .map((s) => s.title)
+        .slice(0, 6);
+      const dislikedSample = stages
+        .filter((s) => (s.id === stage.id ? feedback === 'dislike' : s.feedback === 'dislike'))
+        .map((s) => s.title)
+        .slice(0, 6);
+
+      // Fire asynchronous background update to lightweight Gemini model (#3)
+      setPreferenceSyncing(true);
+      void updateUserMusicPreference({
+        currentPreference: {
+          summary: userMusicPreference.summary,
+          likedKeywords: userMusicPreference.likedKeywords,
+          dislikedKeywords: userMusicPreference.dislikedKeywords,
+        },
+        trackTitle: stage.title,
+        trackPrompt: stage.aiPrompt || stage.subtitle,
+        trackCategory: stage.category ? MUSIC_CATEGORY_MAP[stage.category]?.label : undefined,
+        trackBpm: stage.bpm,
+        feedback,
+        likedTracksSample: likedSample,
+        dislikedTracksSample: dislikedSample,
+        userApiKey: sessionGeminiKey,
+      })
+        .then((res) => {
+          setUserMusicPreference((prev) =>
+            saveUserMusicPreference({
+              ...prev,
+              summary: res.summary || prev.summary,
+              likedKeywords: res.likedKeywords,
+              dislikedKeywords: res.dislikedKeywords,
+              updatedAt: Date.now(),
+              lastUpdatedBy: 'ai',
+            }),
+          );
+        })
+        .catch(() => {
+          // Graceful local fallback: preference still persists locally even without network/API key
+          setUserMusicPreference((prev) => {
+            if (prev.summary.trim()) return prev;
+            const catLabel = stage.category ? MUSIC_CATEGORY_MAP[stage.category]?.label ?? stage.category : '';
+            const kw = `${catLabel} ${Math.round(stage.bpm)}BPM`.trim();
+            const likedKeywords =
+              feedback === 'like'
+                ? Array.from(new Set([...prev.likedKeywords, kw])).slice(0, 12)
+                : prev.likedKeywords;
+            const dislikedKeywords =
+              feedback === 'dislike'
+                ? Array.from(new Set([...prev.dislikedKeywords, kw])).slice(0, 10)
+                : prev.dislikedKeywords;
+            return saveUserMusicPreference({
+              ...prev,
+              summary:
+                likedKeywords.length > 0 || dislikedKeywords.length > 0
+                  ? `${likedKeywords.length > 0 ? `偏好：${likedKeywords.join('、')}` : ''}${
+                      dislikedKeywords.length > 0 ? `；避开：${dislikedKeywords.join('、')}` : ''
+                    }`
+                  : prev.summary,
+              likedKeywords,
+              dislikedKeywords,
+              updatedAt: Date.now(),
+              lastUpdatedBy: 'ai',
+            });
+          });
+        })
+        .finally(() => {
+          setPreferenceSyncing(false);
+        });
+    },
+    [persistMetaPatch, stages, userMusicPreference, sessionGeminiKey],
   );
 
   const handleUpdateTrackCategory = useCallback(
@@ -1346,6 +1512,11 @@ export default function App() {
     });
   }, [rogueState, launchStage]);
 
+  // Rogue: Cancel active branch generation (#12)
+  const handleCancelRogueBranch = useCallback(() => {
+    rogueAbortRef.current?.abort();
+  }, []);
+
   // Rogue: Generate Branch A (continue style harder) or Branch B (new style + dynamic skin) with Lyria 3.5 (~3 min)
   const handleRogueChooseBranch = useCallback(
     async (choice: RogueBranchChoice) => {
@@ -1353,8 +1524,17 @@ export default function App() {
       const curStage = rogueState.currentStage;
       const nextDepth = rogueState.depth + 1;
 
+      const controller = new AbortController();
+      rogueAbortRef.current = controller;
       setRogueGeneratingBranch(true);
+      setRogueBranchSlow(false);
       setRogueBranchError(null);
+
+      const ctrlOpts = {
+        signal: controller.signal,
+        slowThresholdMs: 10_000,
+        onSlowResponse: () => setRogueBranchSlow(true),
+      };
 
       try {
         let title = `${curStage.title} · 续章`;
@@ -1366,7 +1546,7 @@ export default function App() {
         if (choice === 'continue-harder') {
           const plan = buildContinueHarderPrompt(curStage, nextDepth);
           title = plan.title;
-          prompt = plan.prompt;
+          prompt = applyUserPreferenceToPrompt(plan.prompt, userMusicPreference);
           bpmHint = plan.bpmHint;
           targetRatio = plan.nextRatioScale;
           setRogueBranchNote('正在调用 Lyria 3.5 生成延续风格高难长曲（约 3 分钟）...');
@@ -1374,19 +1554,23 @@ export default function App() {
           setRogueBranchNote('正在构思全新曲风...');
           const avoid = rogueState.recentStyleTags.join(', ');
           try {
-            const idea = await generateRogueStyleIdea({
-              avoidStyles: avoid,
-              depth: nextDepth,
-              userApiKey: sessionGeminiKey,
-            });
+            const idea = await generateRogueStyleIdea(
+              {
+                avoidStyles: avoid,
+                depth: nextDepth,
+                userApiKey: sessionGeminiKey,
+              },
+              ctrlOpts,
+            );
             title = idea.title;
-            prompt = idea.prompt;
+            prompt = applyUserPreferenceToPrompt(idea.prompt, userMusicPreference);
             bpmHint = idea.bpmHint;
             newStyleTag = idea.styleTag || idea.categoryLabel;
-          } catch {
+          } catch (ideaErr) {
+            if (isAbortError(ideaErr)) throw ideaErr;
             const fallback = generateRandomAiMusicIdea(curStage.title);
             title = fallback.title;
-            prompt = fallback.prompt;
+            prompt = applyUserPreferenceToPrompt(fallback.prompt, userMusicPreference);
             bpmHint = fallback.bpmHint;
             newStyleTag = fallback.categoryLabel;
           }
@@ -1394,14 +1578,17 @@ export default function App() {
           setRogueBranchNote(`正在调用 Lyria 3.5 创作「${title}」（约 3 分钟）...`);
         }
 
-        const res = await requestLyriaMusic({
-          prompt,
-          model: 'lyria-3.5',
-          bpmHint,
-          durationSec: 180,
-          titleHint: title,
-          userApiKey: sessionGeminiKey,
-        });
+        const res = await requestLyriaMusic(
+          {
+            prompt,
+            model: 'lyria-3.5',
+            bpmHint,
+            durationSec: 180,
+            titleHint: title,
+            userApiKey: sessionGeminiKey,
+          },
+          ctrlOpts,
+        );
 
         setRogueBranchNote('正在解码音频并编排 Rogue 关卡谱面...');
         const decoded =
@@ -1436,27 +1623,31 @@ export default function App() {
               endRatio: Number((s.endSec / totalDur).toFixed(3)),
               meanEnergy: Number(s.meanEnergy.toFixed(2)),
             }));
-            const skinResp = await generateAiSkinPack({
-              prompt: `Dynamic skin for Rogue stage "${title}" (${MUSIC_CATEGORY_MAP[cat.category].label}, ${analysis.detectedBpm} BPM): ${prompt.slice(0, 240)}`,
-              provider: aiProviderPrefs.provider,
-              geminiModel: aiProviderPrefs.geminiModel,
-              openaiBaseUrl: aiProviderPrefs.openaiBaseUrl,
-              openaiModel: aiProviderPrefs.openaiModel,
-              geminiApiKey: sessionGeminiKey,
-              openaiApiKey: sessionOpenAiKey,
-              audioBase64: compact.base64,
-              audioMimeType: compact.mimeType,
-              musicMeta: {
-                title,
-                bpm: analysis.detectedBpm,
-                category: MUSIC_CATEGORY_MAP[cat.category].label,
-                prompt: prompt.slice(0, 240),
+            const skinResp = await generateAiSkinPack(
+              {
+                prompt: `Dynamic skin for Rogue stage "${title}" (${MUSIC_CATEGORY_MAP[cat.category].label}, ${analysis.detectedBpm} BPM): ${prompt.slice(0, 240)}`,
+                provider: aiProviderPrefs.provider,
+                geminiModel: aiProviderPrefs.geminiModel,
+                openaiBaseUrl: aiProviderPrefs.openaiBaseUrl,
+                openaiModel: aiProviderPrefs.openaiModel,
+                geminiApiKey: sessionGeminiKey,
+                openaiApiKey: sessionOpenAiKey,
+                audioBase64: compact.base64,
+                audioMimeType: compact.mimeType,
+                musicMeta: {
+                  title,
+                  bpm: analysis.detectedBpm,
+                  category: MUSIC_CATEGORY_MAP[cat.category].label,
+                  prompt: prompt.slice(0, 240),
+                },
+                energySections,
               },
-              energySections,
-            });
+              ctrlOpts,
+            );
             handleAddCustomSkin(skinResp.skin);
             assignedSkinId = skinResp.skin.id;
-          } catch {
+          } catch (skinErr) {
+            if (isAbortError(skinErr)) throw skinErr;
             // Keep existing skin if optional skin generation fails
           }
         }
@@ -1506,17 +1697,25 @@ export default function App() {
           rogueDepth: updatedRogue.depth,
         });
       } catch (err) {
-        setRogueBranchError(
-          err instanceof Error ? err.message : '生成 Rogue 分支音乐失败，请检查密钥与网络。',
-        );
+        if (isAbortError(err)) {
+          setRogueBranchError('已提前取消下一关音乐生成，可重新选择分支或返回主页。');
+        } else {
+          logAppError('rogue.branch', err);
+          setRogueBranchError(
+            err instanceof Error ? err.message : '生成 Rogue 分支音乐失败，请检查密钥与网络。',
+          );
+        }
       } finally {
+        rogueAbortRef.current = null;
         setRogueGeneratingBranch(false);
+        setRogueBranchSlow(false);
         setRogueBranchNote(null);
       }
     },
     [
       rogueState,
       rogueGeneratingBranch,
+      userMusicPreference,
       sessionGeminiKey,
       sessionOpenAiKey,
       globalSkinId,
@@ -1526,6 +1725,309 @@ export default function App() {
       handleAdoptTrack,
       launchStage,
     ],
+  );
+
+  // Asynchronous Non-Blocking Background AI Music Generation Runner (#2, #5, #9, #12)
+  const updateBgJob = useCallback((jobId: string, patch: Partial<BackgroundMusicJob>) => {
+    setBackgroundMusicJobs((prev) =>
+      prev.map((j) => (j.id === jobId ? { ...j, ...patch } : j)),
+    );
+  }, []);
+
+  const handleCancelBackgroundMusicJob = useCallback((jobId: string) => {
+    const controller = bgJobAbortMapRef.current.get(jobId);
+    if (controller) {
+      controller.abort();
+      bgJobAbortMapRef.current.delete(jobId);
+    }
+    setBackgroundMusicJobs((prev) =>
+      prev.map((j) =>
+        j.id === jobId
+          ? { ...j, status: 'cancelled', isSlow: false, stageNote: '已提前结束该生成任务。' }
+          : j,
+      ),
+    );
+  }, []);
+
+  const handleDismissBackgroundMusicJob = useCallback((jobId: string) => {
+    setBackgroundMusicJobs((prev) => prev.filter((j) => j.id !== jobId));
+  }, []);
+
+  const handleStartBackgroundMusicGeneration = useCallback(
+    (req: StartBgMusicRequest) => {
+      const jobId = `bgjob-${Date.now()}-${Math.floor(Math.random() * 9999)}`;
+      const controller = new AbortController();
+      bgJobAbortMapRef.current.set(jobId, controller);
+
+      const hasImages = Boolean(req.images && req.images.length > 0);
+      const model = resolveLyriaModelForDuration(req.durationSec, hasImages);
+      const safeTitle = req.titleHint.trim().slice(0, 32) || 'AI 原创音律';
+
+      const newJob: BackgroundMusicJob = {
+        id: jobId,
+        status: 'generating',
+        title: safeTitle,
+        prompt: req.prompt,
+        startedAt: Date.now(),
+        elapsedSec: 0,
+        isSlow: false,
+        stageNote: `正在调用 ${model} 创作约 ${req.durationSec}s 音乐...`,
+        syncSkin: req.autoGenerateSkin,
+      };
+      setBackgroundMusicJobs((prev) => [newJob, ...prev].slice(0, 5));
+
+      const ctrlOpts = {
+        signal: controller.signal,
+        slowThresholdMs: 10_000,
+        onSlowResponse: () => updateBgJob(jobId, { isSlow: true }),
+      };
+
+      void (async () => {
+        try {
+          const res = await requestLyriaMusic(
+            {
+              prompt: req.prompt,
+              model,
+              bpmHint: req.bpmHint,
+              durationSec: req.durationSec,
+              titleHint: safeTitle,
+              images: req.images,
+              userApiKey: sessionGeminiKey,
+            },
+            ctrlOpts,
+          );
+          if (controller.signal.aborted) return;
+
+          updateBgJob(jobId, {
+            status: 'decoding',
+            isSlow: false,
+            stageNote: '正在解码音频、提取节拍并生成谱面...',
+          });
+
+          const decoded =
+            res.kind === 'bytes'
+              ? await audioPlayer.decodeAudioBytes(res.audioBytes, res.mimeType, req.durationSec)
+              : await audioPlayer.decodeDataUrl(res.audioDataUrl, req.durationSec);
+          if (controller.signal.aborted) return;
+
+          const analysis = analyzeAudioBuffer(decoded.audioBuffer);
+          const chart = generateProportionalChart(analysis, {
+            ratioScale,
+            seed: Math.floor(Date.now() % 100000),
+          });
+
+          let categoryRes = classifyMusicLightweight({
+            title: safeTitle,
+            prompt: req.prompt,
+            bpm: analysis.detectedBpm,
+            features: analysis.features,
+          });
+          let finalMethod: 'gemini-decision-1' | 'acoustic-lite' = 'acoustic-lite';
+          try {
+            const dec = await classifyMusicWithDecisionModel({
+              title: safeTitle,
+              prompt: req.prompt,
+              lyrics: res.lyrics,
+              bpm: analysis.detectedBpm,
+              brightness: analysis.features.brightness,
+              bassRatio: analysis.features.bassRatio,
+              dynamicRange: analysis.features.dynamicRange,
+              averageEnergy: analysis.features.averageEnergy,
+              userApiKey: sessionGeminiKey,
+            });
+            categoryRes = {
+              category: dec.category,
+              confidence: dec.confidence,
+              method: 'acoustic-lite',
+            };
+            finalMethod = 'gemini-decision-1';
+          } catch {
+            // Optional classification
+          }
+          if (controller.signal.aborted) return;
+
+          let matchedSkinId: string | undefined;
+          if (req.autoGenerateSkin) {
+            try {
+              updateBgJob(jobId, {
+                status: 'skinning',
+                isSlow: false,
+                stageNote: '正在同步生成专属分段动态视觉皮肤...',
+              });
+              const compactAudio = audioPlayer.encodeAudioBufferToCompactBase64Wav(
+                decoded.audioBuffer,
+                45,
+              );
+              const totalDur = Math.max(1, analysis.durationSec);
+              const energySections = analysis.sections.slice(0, 8).map((s) => ({
+                intensity: s.intensity,
+                startRatio: Number((s.startSec / totalDur).toFixed(3)),
+                endRatio: Number((s.endSec / totalDur).toFixed(3)),
+                meanEnergy: Number(s.meanEnergy.toFixed(2)),
+              }));
+              const skinResp = await generateAiSkinPack(
+                {
+                  prompt: `Matching visual skin for song "${safeTitle}" (${MUSIC_CATEGORY_MAP[categoryRes.category].label}, ${analysis.detectedBpm} BPM): ${req.prompt.slice(0, 260)}`,
+                  provider: aiProviderPrefs.provider,
+                  geminiModel: aiProviderPrefs.geminiModel,
+                  openaiBaseUrl: aiProviderPrefs.openaiBaseUrl,
+                  openaiModel: aiProviderPrefs.openaiModel,
+                  geminiApiKey: sessionGeminiKey,
+                  openaiApiKey: sessionOpenAiKey,
+                  audioBase64: compactAudio.base64,
+                  audioMimeType: compactAudio.mimeType,
+                  musicMeta: {
+                    title: safeTitle,
+                    bpm: analysis.detectedBpm,
+                    category: MUSIC_CATEGORY_MAP[categoryRes.category].label,
+                    prompt: req.prompt.slice(0, 280),
+                    lyrics: res.lyrics?.slice(0, 180),
+                  },
+                  energySections,
+                },
+                ctrlOpts,
+              );
+
+              let finalSkin = skinResp.skin;
+              // Opt-in backdrop image generation (#9)
+              if (aiProviderPrefs.enableImageGenForSkins && !controller.signal.aborted) {
+                try {
+                  const bgResp = await generateSkinBackdropImage(
+                    {
+                      prompt: `${safeTitle} · ${finalSkin.description}`,
+                      skinName: finalSkin.name,
+                      styleTag: finalSkin.styleTag,
+                      palette: [finalSkin.ui.canvasBaseColor, finalSkin.ui.accentHex],
+                      model: aiProviderPrefs.geminiImageModel,
+                      userApiKey: sessionGeminiKey,
+                    },
+                    ctrlOpts,
+                  );
+                  const assetId = `bg-${Date.now()}-${Math.floor(Math.random() * 999)}`;
+                  await saveSkinBackdropImage(assetId, bgResp.dataUrl, bgResp.mimeType);
+                  finalSkin = sanitizeGameSkinPack(
+                    {
+                      ...finalSkin,
+                      ui: {
+                        ...finalSkin.ui,
+                        backdropMode: 'image',
+                        backdropUrl: bgResp.dataUrl,
+                        backdropImageAssetId: assetId,
+                        backdropImageMotion: 'ken-burns',
+                      },
+                    },
+                    { id: finalSkin.id, author: finalSkin.author },
+                  );
+                } catch {
+                  // Procedural skin remains intact
+                }
+              }
+
+              handleAddCustomSkin(finalSkin);
+              handleSelectSkin(finalSkin);
+              matchedSkinId = finalSkin.id;
+            } catch (skinErr) {
+              if (isAbortError(skinErr)) throw skinErr;
+            }
+          }
+
+          if (controller.signal.aborted) return;
+
+          const maxPossibleScore = Math.max(2400, chart.tiles.length * 360);
+          const newStage: StageConfig = {
+            id: `lyria-${Date.now()}-${Math.floor(Math.random() * 999)}`,
+            stageNumber: 99,
+            title: safeTitle,
+            subtitle: `AI 作曲 · ${analysis.detectedBpm} BPM · ${Math.round(analysis.durationSec)}s`,
+            composerTag: `Lyria (${res.model})`,
+            source: 'lyria',
+            difficultyLabel: req.remixOfId
+              ? `AI Remix · ${ratioScale}x`
+              : `AI 原创 · ${ratioScale}x`,
+            targetScore: Math.round(maxPossibleScore * 0.62),
+            starThresholds: [
+              Math.round(maxPossibleScore * 0.35),
+              Math.round(maxPossibleScore * 0.62),
+              Math.round(maxPossibleScore * 0.85),
+            ],
+            themeId: analysis.suggestedThemeId,
+            defaultSkinId: matchedSkinId,
+            ratioScale,
+            bpm: analysis.detectedBpm,
+            durationSec: analysis.durationSec,
+            lyrics: res.lyrics,
+            aiPrompt: req.prompt,
+            remixOfId: req.remixOfId,
+            chart,
+            analysis,
+            persistedOffline: true,
+            category: categoryRes.category,
+            categoryConfidence: categoryRes.confidence,
+            categoryMethod: finalMethod,
+            createdAt: Date.now(),
+          };
+
+          handleAdoptTrack(newStage, decoded.audioBuffer, decoded.rawBytes, res.mimeType, false);
+          updateBgJob(jobId, {
+            status: 'done',
+            isSlow: false,
+            resultStageId: newStage.id,
+            resultStageTitle: newStage.title,
+            stageNote: `已生成并存入曲库（${MUSIC_CATEGORY_MAP[categoryRes.category].label}${
+              matchedSkinId ? ' · 已绑定动态皮肤' : ''
+            }），点击即可演奏！`,
+          });
+
+          // Only auto-start immediately if player explicitly chose autoPlay AND is still idle on title/menus
+          if (req.autoPlay && phase === 'title') {
+            setSelectedStageId(newStage.id);
+            setActiveTab('play');
+            launchStage(newStage, decoded.audioBuffer);
+          }
+        } catch (err) {
+          if (isAbortError(err) || controller.signal.aborted) {
+            updateBgJob(jobId, {
+              status: 'cancelled',
+              isSlow: false,
+              stageNote: '已提前结束生成任务。',
+            });
+          } else {
+            logAppError('backgroundMusic', err);
+            updateBgJob(jobId, {
+              status: 'error',
+              isSlow: false,
+              error: err instanceof Error ? err.message : 'AI 音乐后台生成失败。',
+              stageNote: '生成失败',
+            });
+          }
+        } finally {
+          bgJobAbortMapRef.current.delete(jobId);
+        }
+      })();
+    },
+    [
+      sessionGeminiKey,
+      sessionOpenAiKey,
+      ratioScale,
+      aiProviderPrefs,
+      handleAddCustomSkin,
+      handleSelectSkin,
+      handleAdoptTrack,
+      updateBgJob,
+      phase,
+      launchStage,
+    ],
+  );
+
+  const handlePlayStageById = useCallback(
+    (stageId: string) => {
+      const target = stages.find((s) => s.id === stageId);
+      if (!target) return;
+      setSelectedStageId(target.id);
+      setActiveTab('play');
+      launchStage(target);
+    },
+    [stages, launchStage],
   );
 
   const handleFinishArcadeManual = useCallback(() => {
@@ -1705,6 +2207,7 @@ export default function App() {
               skin={activeSkin}
               customSkins={customSkins}
               folders={folders}
+              playerProgress={playerProgress}
               defaultRatioScale={ratioScale}
               sessionGeminiKey={sessionGeminiKey}
               onSelectAndPlay={(stage) => {
@@ -1716,6 +2219,7 @@ export default function App() {
               onImportTrack={handleAdoptTrack}
               onRenameTrack={handleRenameTrack}
               onToggleFavorite={handleToggleFavorite}
+              onSetTrackFeedback={handleSetTrackFeedback}
               onUpdateTrackCategory={handleUpdateTrackCategory}
               onUpdateTrackDefaultSkin={handleUpdateTrackDefaultSkin}
               onToggleTrackFolder={handleToggleTrackFolder}
@@ -1728,6 +2232,7 @@ export default function App() {
                 setAiSubTab('music');
                 setActiveTab('ai');
               }}
+              onOpenScoreHistory={() => setHistoryOpen(true)}
             />
           )}
 
@@ -1739,6 +2244,14 @@ export default function App() {
               stages={stages}
               defaultRatioScale={ratioScale}
               aiProviderPrefs={aiProviderPrefs}
+              userMusicPreference={userMusicPreference}
+              onSaveUserMusicPreference={handleSaveUserMusicPreference}
+              preferenceSyncing={preferenceSyncing}
+              backgroundMusicJobs={backgroundMusicJobs}
+              onStartBackgroundMusicGeneration={handleStartBackgroundMusicGeneration}
+              onCancelBackgroundMusicJob={handleCancelBackgroundMusicJob}
+              onDismissBackgroundMusicJob={handleDismissBackgroundMusicJob}
+              onPlayStageById={handlePlayStageById}
               sessionGeminiKey={sessionGeminiKey}
               sessionOpenAiKey={sessionOpenAiKey}
               hasAndroidGeminiKey={androidGeminiStatus.hasSavedKey}
@@ -1748,7 +2261,6 @@ export default function App() {
               onResetToTheme={handleResetToTheme}
               onAddCustomSkin={handleAddCustomSkin}
               onDeleteCustomSkin={handleDeleteCustomSkin}
-              onAdoptAiTrack={handleAdoptTrack}
               onResolveTrackAudioBuffer={resolveStageAudioBuffer}
               onGoToSettings={() => setActiveTab('settings')}
             />
@@ -1759,6 +2271,9 @@ export default function App() {
               skin={activeSkin}
               aiProviderPrefs={aiProviderPrefs}
               onChangeAiProviderPrefs={handleChangeAiProviderPrefs}
+              userMusicPreference={userMusicPreference}
+              onSaveUserMusicPreference={handleSaveUserMusicPreference}
+              preferenceSyncing={preferenceSyncing}
               sessionGeminiKey={sessionGeminiKey}
               onChangeSessionGeminiKey={setSessionGeminiKey}
               sessionOpenAiKey={sessionOpenAiKey}
@@ -1769,10 +2284,8 @@ export default function App() {
               onChangeAndroidOpenAiStatus={setAndroidOpenAiStatus}
               envGeminiConfigured={envGeminiConfigured}
               envGeminiName={envGeminiName}
-              playerProgress={playerProgress}
               updateResult={updateResult}
               onUpdateCheckResult={setUpdateResult}
-              onOpenScoreHistory={() => setHistoryOpen(true)}
             />
           )}
 
@@ -1784,6 +2297,110 @@ export default function App() {
             onSelectTab={setActiveTab}
           />
         </>
+      )}
+
+      {/* Non-blocking Floating Background AI Music Notification Banner (#2 & #12) */}
+      {backgroundMusicJobs.length > 0 && (
+        <div
+          className={`fixed left-3 right-3 sm:left-auto sm:right-5 sm:w-96 z-30 pointer-events-none space-y-2 ${
+            phase === 'title' ? 'bottom-20' : 'top-20 sm:top-24'
+          }`}
+          data-testid="floating-bg-music-jobs"
+        >
+          {backgroundMusicJobs.slice(0, 2).map((job) => {
+            const isRunning =
+              job.status === 'generating' ||
+              job.status === 'decoding' ||
+              job.status === 'skinning';
+            if (phase === 'playing' && !isRunning && job.status !== 'done') return null;
+            return (
+              <div
+                key={job.id}
+                className="skin-panel p-2.5 sm:p-3 pointer-events-auto shadow-xl text-xs space-y-1.5"
+                style={{
+                  borderColor:
+                    job.status === 'done'
+                      ? '#22c55e'
+                      : job.status === 'error'
+                        ? '#ef4444'
+                        : job.isSlow
+                          ? '#f59e0b'
+                          : activeSkin.ui.accentHex,
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    {isRunning ? (
+                      <Loader2 className="w-4 h-4 animate-spin shrink-0" style={{ color: activeSkin.ui.accentHex }} />
+                    ) : job.status === 'done' ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: '#22c55e' }} />
+                    ) : job.status === 'error' ? (
+                      <AlertTriangle className="w-4 h-4 shrink-0" style={{ color: '#f87171' }} />
+                    ) : (
+                      <Music2 className="w-4 h-4 shrink-0" style={{ color: activeSkin.ui.textMuted }} />
+                    )}
+                    <span className="font-bold truncate" style={{ color: activeSkin.ui.textPrimary }}>
+                      {job.status === 'done' ? `创作完成：${job.title}` : `后台作曲：${job.title}`}
+                    </span>
+                    {isRunning && (
+                      <span className="font-mono-num text-[10px]" style={{ color: activeSkin.ui.textMuted }}>
+                        {job.elapsedSec}s
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1 shrink-0">
+                    {isRunning ? (
+                      <button
+                        type="button"
+                        onClick={() => handleCancelBackgroundMusicJob(job.id)}
+                        className="skin-btn h-7 px-2 text-[11px] font-bold cursor-pointer"
+                        style={{ borderColor: activeSkin.ui.dangerHex, color: activeSkin.ui.dangerHex }}
+                      >
+                        提前结束
+                      </button>
+                    ) : (
+                      <>
+                        {job.status === 'done' && job.resultStageId && phase === 'title' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              handlePlayStageById(job.resultStageId!);
+                              handleDismissBackgroundMusicJob(job.id);
+                            }}
+                            className="skin-accent-btn h-7 px-2.5 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Play className="w-3 h-3 fill-current" />
+                            <span>演奏</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleDismissBackgroundMusicJob(job.id)}
+                          aria-label="关闭通知"
+                          className="p-1 cursor-pointer opacity-75 hover:opacity-100"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <div className="text-[11px] line-clamp-2" style={{ color: activeSkin.ui.textMuted }}>
+                  {job.error || job.stageNote}
+                </div>
+
+                {isRunning && job.isSlow && (
+                  <div className="text-[10.5px] flex items-center gap-1" style={{ color: '#fbbf24' }}>
+                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                    <span>模型响应较慢，可继续操作或点击“提前结束”。</span>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
       )}
 
       {/* Active Gameplay HUD */}
@@ -1816,9 +2433,12 @@ export default function App() {
         rogueGeneratingBranch={rogueGeneratingBranch}
         rogueBranchNote={rogueBranchNote}
         rogueBranchError={rogueBranchError}
+        rogueBranchSlow={rogueBranchSlow}
         arcadeSavedTrackTitle={arcadeSavedTrackTitle}
         onRogueChooseBranch={(ch) => void handleRogueChooseBranch(ch)}
+        onCancelRogueBranch={handleCancelRogueBranch}
         onRogueContinueLocal={handleRogueContinueLocal}
+        onSetTrackFeedback={handleSetTrackFeedback}
         onFinishArcade={playMode === 'arcade' ? handleFinishArcadeManual : undefined}
         onResume={handleTogglePause}
         onRestart={handleQuickRestart}
