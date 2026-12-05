@@ -1,9 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
   Dices,
   Download,
+  Eraser,
+  Eye,
+  FolderHeart,
   GitBranch,
   Heart,
   Image as ImageIcon,
@@ -11,8 +14,11 @@ import {
   Loader2,
   Music2,
   Palette,
+  Pencil,
   Play,
   RotateCcw,
+  Save,
+  Search,
   Settings,
   Sliders,
   Sparkles,
@@ -413,7 +419,17 @@ export function AiWorkshopView({
   onResolveTrackAudioBuffer,
   onGoToSettings,
 }: AiWorkshopViewProps) {
-  const [subTab, setSubTab] = useState<'skin' | 'music'>(initialSubTab);
+  const [subTab, setSubTab] = useState<'skin' | 'skin-library' | 'music'>(initialSubTab);
+
+  // Skin library search & AI skin management state
+  const [builtinSkinSearch, setBuiltinSkinSearch] = useState('');
+  const [customSkinSearch, setCustomSkinSearch] = useState('');
+  const [previewCustomSkinId, setPreviewCustomSkinId] = useState<string | null>(
+    () => customSkins[0]?.id ?? null,
+  );
+  const [renamingSkinId, setRenamingSkinId] = useState<string | null>(null);
+  const [renamingSkinName, setRenamingSkinName] = useState('');
+  const [skinManagerNotice, setSkinManagerNotice] = useState<string | null>(null);
 
   // Skin Generator + 2nd-pass refinement + reference images state
   const [skinGenMode, setSkinGenMode] = useState<'create' | 'refine'>('create');
@@ -481,6 +497,45 @@ export function AiWorkshopView({
   }, [remixSourceId, stages]);
 
   const allEditableSkins = [...customSkins, ...SAMPLE_SKIN_PACKS];
+  const filteredSampleSkins = useMemo(() => {
+    const q = builtinSkinSearch.trim().toLowerCase();
+    if (!q) return SAMPLE_SKIN_PACKS;
+    return SAMPLE_SKIN_PACKS.filter(
+      (s) =>
+        s.name.toLowerCase().includes(q) ||
+        s.styleTag.toLowerCase().includes(q) ||
+        s.description.toLowerCase().includes(q),
+    );
+  }, [builtinSkinSearch]);
+
+  const filteredVisualThemes = useMemo(() => {
+    const q = builtinSkinSearch.trim().toLowerCase();
+    if (!q) return VISUAL_THEME_LIST;
+    return VISUAL_THEME_LIST.filter(
+      (t) => t.name.toLowerCase().includes(q) || t.id.toLowerCase().includes(q),
+    );
+  }, [builtinSkinSearch]);
+
+  const filteredCustomSkins = useMemo(() => {
+    const q = customSkinSearch.trim().toLowerCase();
+    if (!q) return customSkins;
+    return customSkins.filter(
+      (s) =>
+        s.name.toLowerCase().includes(q) ||
+        s.styleTag.toLowerCase().includes(q) ||
+        s.description.toLowerCase().includes(q) ||
+        s.canvas.tileShape.toLowerCase().includes(q),
+    );
+  }, [customSkins, customSkinSearch]);
+
+  const previewedCustomSkin = useMemo(() => {
+    if (previewCustomSkinId) {
+      const hit = customSkins.find((s) => s.id === previewCustomSkinId);
+      if (hit) return hit;
+    }
+    return customSkins[0] ?? activeSkin;
+  }, [previewCustomSkinId, customSkins, activeSkin]);
+
   const refineBaseSkin =
     allEditableSkins.find((s) => s.id === refineTargetSkinId) ?? activeSkin;
 
@@ -869,7 +924,7 @@ export function AiWorkshopView({
           </div>
 
           <div
-            className="grid grid-cols-2 p-1 border-solid"
+            className="grid grid-cols-3 p-1 border-solid gap-1"
             style={{
               backgroundColor: activeSkin.ui.surfaceAltBg,
               borderColor: activeSkin.ui.borderColor,
@@ -881,29 +936,43 @@ export function AiWorkshopView({
               type="button"
               data-testid="ai-subtab-skin"
               onClick={() => setSubTab('skin')}
-              className="h-10 text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              className="h-10 px-1 text-[11px] sm:text-sm font-bold inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
               style={{
                 borderRadius: `${Math.max(0, Math.min(9, activeSkin.ui.borderRadiusPx - 2))}px`,
                 backgroundColor: subTab === 'skin' ? activeSkin.ui.accentHex : 'transparent',
                 color: subTab === 'skin' ? activeSkin.ui.accentTextHex : activeSkin.ui.textMuted,
               }}
             >
-              <Palette className="w-4 h-4" />
-              <span>AI 界面与动态风格</span>
+              <Palette className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+              <span>AI 皮肤工坊</span>
+            </button>
+            <button
+              type="button"
+              data-testid="ai-subtab-skin-library"
+              onClick={() => setSubTab('skin-library')}
+              className="h-10 px-1 text-[11px] sm:text-sm font-bold inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
+              style={{
+                borderRadius: `${Math.max(0, Math.min(9, activeSkin.ui.borderRadiusPx - 2))}px`,
+                backgroundColor: subTab === 'skin-library' ? activeSkin.ui.accentHex : 'transparent',
+                color: subTab === 'skin-library' ? activeSkin.ui.accentTextHex : activeSkin.ui.textMuted,
+              }}
+            >
+              <FolderHeart className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+              <span>皮肤管理 ({customSkins.length})</span>
             </button>
             <button
               type="button"
               data-testid="ai-subtab-music"
               onClick={() => setSubTab('music')}
-              className="h-10 text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              className="h-10 px-1 text-[11px] sm:text-sm font-bold inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
               style={{
                 borderRadius: `${Math.max(0, Math.min(9, activeSkin.ui.borderRadiusPx - 2))}px`,
                 backgroundColor: subTab === 'music' ? activeSkin.ui.accentHex : 'transparent',
                 color: subTab === 'music' ? activeSkin.ui.accentTextHex : activeSkin.ui.textMuted,
               }}
             >
-              <Music2 className="w-4 h-4" />
-              <span>AI 音乐作曲 (Lyria 3.5)</span>
+              <Music2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+              <span>Lyria 3.5 作曲</span>
             </button>
           </div>
         </header>
@@ -970,12 +1039,12 @@ export function AiWorkshopView({
 
             {/* Built-in Dynamic + Structural Sample Skins */}
             <section className="skin-panel p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2
                   className="font-display text-sm sm:text-base font-extrabold"
                   style={{ color: activeSkin.ui.textPrimary }}
                 >
-                  预设动态效果 & 结构变形皮肤
+                  皮肤库 · 预设动态效果 &amp; 结构变形皮肤
                 </h2>
                 <button
                   type="button"
@@ -988,8 +1057,48 @@ export function AiWorkshopView({
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                {SAMPLE_SKIN_PACKS.map((sample) => {
+              {/* Skin Library Name Search */}
+              <div className="relative">
+                <Search
+                  className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  style={{ color: activeSkin.ui.textMuted }}
+                />
+                <input
+                  type="text"
+                  data-testid="builtin-skin-search-input"
+                  value={builtinSkinSearch}
+                  onChange={(e) => setBuiltinSkinSearch(e.target.value)}
+                  placeholder="搜索皮肤库名称、风格或描述..."
+                  className="skin-btn w-full h-9 pl-8 pr-8 text-xs outline-none"
+                  style={{
+                    backgroundColor: activeSkin.ui.surfaceAltBg,
+                    borderColor: activeSkin.ui.borderColor,
+                    color: activeSkin.ui.textPrimary,
+                  }}
+                />
+                {builtinSkinSearch.length > 0 && (
+                  <button
+                    type="button"
+                    aria-label="清空皮肤库搜索"
+                    onClick={() => setBuiltinSkinSearch('')}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 cursor-pointer opacity-75 hover:opacity-100"
+                    style={{ color: activeSkin.ui.textMuted }}
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              {filteredSampleSkins.length === 0 ? (
+                <div
+                  className="skin-card p-3 text-xs text-center"
+                  style={{ backgroundColor: activeSkin.ui.surfaceAltBg, color: activeSkin.ui.textMuted }}
+                >
+                  未找到匹配的预设皮肤。
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {filteredSampleSkins.map((sample) => {
                   const selected = activeSkin.id === sample.id;
                   const isDynamic = Boolean(sample.dynamicEffects?.enabled);
                   return (
@@ -1053,14 +1162,20 @@ export function AiWorkshopView({
                     </button>
                   );
                 })}
-              </div>
+                </div>
+              )}
 
               <div className="pt-2 border-t border-solid space-y-2" style={{ borderColor: activeSkin.ui.borderColor }}>
                 <div className="text-xs font-semibold" style={{ color: activeSkin.ui.textMuted }}>
                   经典插画背景主题：
                 </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {VISUAL_THEME_LIST.map((t) => {
+                {filteredVisualThemes.length === 0 ? (
+                  <div className="text-[11px]" style={{ color: activeSkin.ui.textMuted }}>
+                    无匹配的经典插画主题。
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {filteredVisualThemes.map((t) => {
                     const isCurrent = activeSkin.id === `theme-${t.id}`;
                     return (
                       <button
@@ -1085,8 +1200,9 @@ export function AiWorkshopView({
                         <span>{t.name}</span>
                       </button>
                     );
-                  })}
-                </div>
+                    })}
+                  </div>
+                )}
               </div>
             </section>
 
@@ -1367,23 +1483,42 @@ export function AiWorkshopView({
                 </div>
               )}
 
-              <textarea
-                rows={3}
-                data-testid="skin-prompt-input"
-                value={skinPrompt}
-                onChange={(e) => setSkinPrompt(e.target.value)}
-                placeholder={
-                  skinGenMode === 'refine'
-                    ? '输入你的 2 次调整要求（例如：把判定线改成金色激光、方块更圆润透亮、高潮段背景改为红紫霓虹...）'
-                    : '描述你想要的整体美学、方块几何形状、分段动态背景变换与透明度呼吸效果...'
-                }
-                className="skin-btn w-full p-3 text-xs sm:text-sm outline-none resize-none"
-                style={{
-                  backgroundColor: activeSkin.ui.surfaceAltBg,
-                  borderColor: activeSkin.ui.borderColor,
-                  color: activeSkin.ui.textPrimary,
-                }}
-              />
+              <div className="relative">
+                <textarea
+                  rows={3}
+                  data-testid="skin-prompt-input"
+                  value={skinPrompt}
+                  onChange={(e) => setSkinPrompt(e.target.value)}
+                  placeholder={
+                    skinGenMode === 'refine'
+                      ? '输入你的 2 次调整要求（例如：把判定线改成金色激光、方块更圆润透亮、高潮段背景改为红紫霓虹...）'
+                      : '描述你想要的整体美学、方块几何形状、分段动态背景变换与透明度呼吸效果...'
+                  }
+                  className="skin-btn w-full p-3 pr-20 text-xs sm:text-sm outline-none resize-none"
+                  style={{
+                    backgroundColor: activeSkin.ui.surfaceAltBg,
+                    borderColor: activeSkin.ui.borderColor,
+                    color: activeSkin.ui.textPrimary,
+                  }}
+                />
+                {skinPrompt.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="clear-skin-prompt-btn"
+                    onClick={() => setSkinPrompt('')}
+                    aria-label="一键清空皮肤提示词"
+                    className="skin-btn absolute top-2 right-2 h-7 px-2 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                    style={{
+                      backgroundColor: activeSkin.ui.surfaceBg,
+                      borderColor: activeSkin.ui.borderColor,
+                      color: activeSkin.ui.textMuted,
+                    }}
+                  >
+                    <Eraser className="w-3 h-3" />
+                    <span>清空</span>
+                  </button>
+                )}
+              </div>
 
               <div className="flex flex-col sm:flex-row gap-2">
                 <button
@@ -1448,55 +1583,401 @@ export function AiWorkshopView({
               )}
             </section>
 
-            {/* User Generated AI Skins Shelf */}
-            {customSkins.length > 0 && (
-              <section className="skin-panel p-4 space-y-2.5">
+            {/* Quick Link to Dedicated AI Skin Management Menu */}
+            <section className="skin-panel p-3.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs" style={{ color: activeSkin.ui.textMuted }}>
+                已保存 <strong style={{ color: activeSkin.ui.accentHex }}>{customSkins.length}</strong> 款 AI 定制皮肤，可前往独立管理菜单预览、保存、重命名或搜索。
+              </div>
+              <button
+                type="button"
+                onClick={() => setSubTab('skin-library')}
+                className="skin-btn h-8 px-3 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                style={{
+                  backgroundColor: activeSkin.ui.surfaceAltBg,
+                  borderColor: activeSkin.ui.accentHex,
+                  color: activeSkin.ui.accentHex,
+                }}
+              >
+                <FolderHeart className="w-3.5 h-3.5" />
+                <span>打开 AI 皮肤管理与预览 →</span>
+              </button>
+            </section>
+          </div>
+        )}
+
+        {/* SUBTAB 2: DEDICATED AI SKIN SAVE, PREVIEW & SEARCH MANAGER */}
+        {subTab === 'skin-library' && (
+          <div className="space-y-4" data-testid="ai-skin-manager-view">
+            {/* Live Preview & Save Toolbar */}
+            <section className="skin-panel p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-bold" style={{ color: activeSkin.ui.accentHex }}>
+                    AI 皮肤预览与管理 · {previewedCustomSkin.styleTag}
+                    {previewedCustomSkin.dynamicEffects?.enabled ? ' · ✨ 动态特效' : ''}
+                  </div>
+                  <h2
+                    className="font-display text-base sm:text-lg font-extrabold"
+                    style={{ color: activeSkin.ui.textPrimary }}
+                  >
+                    {previewedCustomSkin.name}
+                    {previewedCustomSkin.id === activeSkin.id && (
+                      <span
+                        className="ml-2 text-[10px] px-1.5 py-0.5 align-middle"
+                        style={{
+                          backgroundColor: activeSkin.ui.accentHex,
+                          color: activeSkin.ui.accentTextHex,
+                          borderRadius: '4px',
+                        }}
+                      >
+                        当前使用中
+                      </span>
+                    )}
+                  </h2>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="save-active-skin-copy-btn"
+                    onClick={() => {
+                      const copyId = `ai-skin-copy-${Date.now()}`;
+                      const copyAuthor = activeSkin.author === 'openai' ? 'openai' : 'gemini';
+                      const snapshot = sanitizeGameSkinPack(
+                        {
+                          ...activeSkin,
+                          id: copyId,
+                          name: `${activeSkin.name} (收藏副本)`.slice(0, 32),
+                          author: copyAuthor,
+                        },
+                        { id: copyId, author: copyAuthor },
+                      );
+                      onAddCustomSkin(snapshot);
+                      setPreviewCustomSkinId(snapshot.id);
+                      setSkinManagerNotice(`已将「${activeSkin.name}」保存为 AI 皮肤副本。`);
+                    }}
+                    className="skin-btn h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                    style={{
+                      backgroundColor: activeSkin.ui.surfaceAltBg,
+                      borderColor: activeSkin.ui.accentHex,
+                      color: activeSkin.ui.accentHex,
+                    }}
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>保存当前皮肤副本</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => skinImportRef.current?.click()}
+                    className="skin-btn h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                    style={{
+                      backgroundColor: activeSkin.ui.surfaceAltBg,
+                      borderColor: activeSkin.ui.borderColor,
+                      color: activeSkin.ui.textPrimary,
+                    }}
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>导入 JSON</span>
+                  </button>
+                </div>
+              </div>
+
+              <SkinLivePreviewCanvas skin={previewedCustomSkin} />
+
+              <p className="text-xs" style={{ color: activeSkin.ui.textMuted }}>
+                {previewedCustomSkin.description}
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  data-testid="apply-previewed-skin-btn"
+                  onClick={() => {
+                    onSelectSkin(previewedCustomSkin);
+                    setSkinManagerNotice(`已应用皮肤「${previewedCustomSkin.name}」。`);
+                  }}
+                  className="skin-accent-btn h-9 px-3.5 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>应用到游戏</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSkinGenMode('refine');
+                    setRefineTargetSkinId(previewedCustomSkin.id);
+                    setSkinPrompt('');
+                    setSubTab('skin');
+                  }}
+                  className="skin-btn h-9 px-3 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  style={{
+                    backgroundColor: activeSkin.ui.surfaceAltBg,
+                    borderColor: activeSkin.ui.borderColor,
+                    color: activeSkin.ui.textPrimary,
+                  }}
+                >
+                  <Sliders className="w-3.5 h-3.5" />
+                  <span>2 次微调此皮肤</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    exportTextFileCrossPlatform(
+                      `${previewedCustomSkin.id}.skin.json`,
+                      JSON.stringify(previewedCustomSkin, null, 2),
+                      'application/json;charset=utf-8',
+                    );
+                  }}
+                  className="skin-btn h-9 px-3 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  style={{
+                    backgroundColor: activeSkin.ui.surfaceAltBg,
+                    borderColor: activeSkin.ui.borderColor,
+                    color: activeSkin.ui.textPrimary,
+                  }}
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>导出 JSON</span>
+                </button>
+              </div>
+
+              {skinManagerNotice && (
+                <div className="text-xs font-medium" style={{ color: activeSkin.ui.accentHex }}>
+                  {skinManagerNotice}
+                </div>
+              )}
+            </section>
+
+            {/* Saved AI Skins List + Search */}
+            <section className="skin-panel p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3
-                  className="font-display text-sm font-extrabold"
+                  className="font-display text-sm sm:text-base font-extrabold"
                   style={{ color: activeSkin.ui.textPrimary }}
                 >
-                  我的 AI 定制皮肤 ({customSkins.length})
+                  已保存的 AI 生成皮肤 ({customSkins.length})
                 </h3>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {customSkins.map((cs) => {
-                    const selected = activeSkin.id === cs.id;
+                <button
+                  type="button"
+                  onClick={() => setSubTab('skin')}
+                  className="text-xs font-bold cursor-pointer"
+                  style={{ color: activeSkin.ui.accentHex }}
+                >
+                  + 去生成新皮肤
+                </button>
+              </div>
+
+              <div className="relative">
+                <Search
+                  className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  style={{ color: activeSkin.ui.textMuted }}
+                />
+                <input
+                  type="text"
+                  data-testid="custom-skin-search-input"
+                  value={customSkinSearch}
+                  onChange={(e) => setCustomSkinSearch(e.target.value)}
+                  placeholder="搜索 AI 皮肤名称、风格标签、形状或描述..."
+                  className="skin-btn w-full h-9 pl-8 pr-8 text-xs outline-none"
+                  style={{
+                    backgroundColor: activeSkin.ui.surfaceAltBg,
+                    borderColor: activeSkin.ui.borderColor,
+                    color: activeSkin.ui.textPrimary,
+                  }}
+                />
+                {customSkinSearch.length > 0 && (
+                  <button
+                    type="button"
+                    aria-label="清空 AI 皮肤搜索"
+                    onClick={() => setCustomSkinSearch('')}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 cursor-pointer opacity-75 hover:opacity-100"
+                    style={{ color: activeSkin.ui.textMuted }}
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              {filteredCustomSkins.length === 0 ? (
+                <div
+                  className="skin-card p-4 text-xs text-center space-y-2"
+                  style={{ backgroundColor: activeSkin.ui.surfaceAltBg, color: activeSkin.ui.textMuted }}
+                >
+                  <div>
+                    {customSkins.length === 0
+                      ? '暂无已保存的 AI 定制皮肤，可点击上方“保存当前皮肤副本”或前往“AI 皮肤工坊”生成。'
+                      : '未找到匹配的 AI 定制皮肤。'}
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {filteredCustomSkins.map((cs) => {
+                    const isApplied = activeSkin.id === cs.id;
+                    const isPreviewing = previewedCustomSkin.id === cs.id;
+                    const isRenaming = renamingSkinId === cs.id;
                     return (
                       <div
                         key={cs.id}
-                        className="skin-card p-3 flex items-center justify-between gap-2"
+                        className="skin-card p-3 space-y-2"
                         style={{
                           backgroundColor: activeSkin.ui.surfaceAltBg,
-                          borderColor: selected ? activeSkin.ui.accentHex : activeSkin.ui.borderColor,
+                          borderColor: isPreviewing
+                            ? activeSkin.ui.accentHex
+                            : activeSkin.ui.borderColor,
                         }}
                       >
-                        <button
-                          type="button"
-                          onClick={() => onSelectSkin(cs)}
-                          className="min-w-0 flex-1 text-left cursor-pointer"
-                        >
-                          <div className="text-xs font-bold truncate" style={{ color: activeSkin.ui.textPrimary }}>
-                            {cs.name}
-                            {cs.dynamicEffects?.enabled ? ' ✨' : ''}
+                        {isRenaming ? (
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={renamingSkinName}
+                              onChange={(e) => setRenamingSkinName(e.target.value)}
+                              maxLength={32}
+                              className="skin-btn flex-1 h-8 px-2 text-xs outline-none"
+                              style={{
+                                backgroundColor: activeSkin.ui.surfaceBg,
+                                borderColor: activeSkin.ui.accentHex,
+                                color: activeSkin.ui.textPrimary,
+                              }}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const trimmed = renamingSkinName.trim();
+                                if (trimmed) {
+                                  onAddCustomSkin({ ...cs, name: trimmed });
+                                  setSkinManagerNotice(`已重命名为「${trimmed}」。`);
+                                }
+                                setRenamingSkinId(null);
+                              }}
+                              className="skin-btn h-8 px-2 text-xs font-bold cursor-pointer"
+                              style={{ borderColor: activeSkin.ui.accentHex, color: activeSkin.ui.accentHex }}
+                            >
+                              保存
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setRenamingSkinId(null)}
+                              className="skin-btn h-8 px-2 text-xs cursor-pointer"
+                              style={{ color: activeSkin.ui.textMuted }}
+                            >
+                              取消
+                            </button>
                           </div>
-                          <div className="text-[11px] truncate" style={{ color: activeSkin.ui.textMuted }}>
-                            {cs.canvas.tileShape} · {cs.canvas.tileTexture} · {cs.author}
+                        ) : (
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs font-bold truncate" style={{ color: activeSkin.ui.textPrimary }}>
+                                {cs.name}
+                                {cs.dynamicEffects?.enabled ? ' ✨' : ''}
+                                {isApplied ? ' · 使用中' : ''}
+                              </div>
+                              <div className="text-[11px] truncate" style={{ color: activeSkin.ui.textMuted }}>
+                                {cs.styleTag} · {cs.canvas.tileShape} · {cs.author}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <span
+                                className="w-3.5 h-3.5 rounded-sm border"
+                                style={{
+                                  backgroundColor: cs.canvas.tileFillTop,
+                                  borderColor: cs.canvas.tileBorderColor,
+                                }}
+                              />
+                              <span
+                                className="w-3.5 h-3.5 rounded-sm"
+                                style={{ backgroundColor: cs.ui.accentHex }}
+                              />
+                            </div>
                           </div>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onDeleteCustomSkin(cs.id)}
-                          aria-label={`删除皮肤 ${cs.name}`}
-                          className="p-1.5 cursor-pointer"
-                          style={{ color: activeSkin.ui.dangerHex }}
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setPreviewCustomSkinId(cs.id)}
+                            className="skin-btn h-7 px-2 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            style={{
+                              backgroundColor: isPreviewing ? activeSkin.ui.accentHex : activeSkin.ui.surfaceBg,
+                              borderColor: isPreviewing ? activeSkin.ui.accentHex : activeSkin.ui.borderColor,
+                              color: isPreviewing ? activeSkin.ui.accentTextHex : activeSkin.ui.textPrimary,
+                            }}
+                          >
+                            <Eye className="w-3 h-3" />
+                            <span>{isPreviewing ? '预览中' : '预览'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectSkin(cs);
+                              setPreviewCustomSkinId(cs.id);
+                              setSkinManagerNotice(`已应用皮肤「${cs.name}」。`);
+                            }}
+                            className="skin-btn h-7 px-2 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            style={{
+                              backgroundColor: activeSkin.ui.surfaceBg,
+                              borderColor: activeSkin.ui.accentHex,
+                              color: activeSkin.ui.accentHex,
+                            }}
+                          >
+                            <Check className="w-3 h-3" />
+                            <span>应用</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingSkinId(cs.id);
+                              setRenamingSkinName(cs.name);
+                            }}
+                            aria-label={`重命名皮肤 ${cs.name}`}
+                            className="skin-btn h-7 px-2 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                            style={{
+                              backgroundColor: activeSkin.ui.surfaceBg,
+                              borderColor: activeSkin.ui.borderColor,
+                              color: activeSkin.ui.textMuted,
+                            }}
+                          >
+                            <Pencil className="w-3 h-3" />
+                            <span>重命名</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              exportTextFileCrossPlatform(
+                                `${cs.id}.skin.json`,
+                                JSON.stringify(cs, null, 2),
+                                'application/json;charset=utf-8',
+                              );
+                            }}
+                            aria-label={`导出皮肤 ${cs.name}`}
+                            className="skin-btn h-7 px-2 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                            style={{
+                              backgroundColor: activeSkin.ui.surfaceBg,
+                              borderColor: activeSkin.ui.borderColor,
+                              color: activeSkin.ui.textMuted,
+                            }}
+                          >
+                            <Download className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteCustomSkin(cs.id)}
+                            aria-label={`删除皮肤 ${cs.name}`}
+                            className="skin-btn h-7 px-2 text-[11px] inline-flex items-center gap-1 cursor-pointer ml-auto"
+                            style={{
+                              backgroundColor: activeSkin.ui.surfaceBg,
+                              borderColor: activeSkin.ui.borderColor,
+                              color: activeSkin.ui.dangerHex,
+                            }}
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
                       </div>
                     );
                   })}
                 </div>
-              </section>
-            )}
+              )}
+            </section>
           </div>
         )}
 
@@ -1926,19 +2407,38 @@ export function AiWorkshopView({
                       </div>
                     )}
 
-                    <textarea
-                      rows={4}
-                      data-testid="music-prompt-input"
-                      value={musicPrompt}
-                      onChange={(e) => setMusicPrompt(e.target.value)}
-                      placeholder="输入乐器、风格、情绪、节奏或 [Verse]/[Chorus] 歌词结构..."
-                      className="skin-btn w-full p-3 text-xs sm:text-sm outline-none resize-y"
-                      style={{
-                        backgroundColor: activeSkin.ui.surfaceAltBg,
-                        borderColor: activeSkin.ui.borderColor,
-                        color: activeSkin.ui.textPrimary,
-                      }}
-                    />
+                    <div className="relative">
+                      <textarea
+                        rows={4}
+                        data-testid="music-prompt-input"
+                        value={musicPrompt}
+                        onChange={(e) => setMusicPrompt(e.target.value)}
+                        placeholder="输入乐器、风格、情绪、节奏或 [Verse]/[Chorus] 歌词结构..."
+                        className="skin-btn w-full p-3 pr-20 text-xs sm:text-sm outline-none resize-y"
+                        style={{
+                          backgroundColor: activeSkin.ui.surfaceAltBg,
+                          borderColor: activeSkin.ui.borderColor,
+                          color: activeSkin.ui.textPrimary,
+                        }}
+                      />
+                      {musicPrompt.length > 0 && (
+                        <button
+                          type="button"
+                          data-testid="clear-music-prompt-btn"
+                          onClick={() => setMusicPrompt('')}
+                          aria-label="一键清空音乐提示词"
+                          className="skin-btn absolute top-2 right-2 h-7 px-2 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          style={{
+                            backgroundColor: activeSkin.ui.surfaceBg,
+                            borderColor: activeSkin.ui.borderColor,
+                            color: activeSkin.ui.textMuted,
+                          }}
+                        >
+                          <Eraser className="w-3 h-3" />
+                          <span>清空</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -2017,18 +2517,38 @@ export function AiWorkshopView({
                     ))}
                   </div>
 
-                  <textarea
-                    rows={3}
-                    value={remixDirection}
-                    onChange={(e) => setRemixDirection(e.target.value)}
-                    placeholder="描述你希望如何再创作这首曲子（例如：保留主旋律但改为赛博朋克电音或国风交响）..."
-                    className="skin-btn w-full p-3 text-xs sm:text-sm outline-none resize-none"
-                    style={{
-                      backgroundColor: activeSkin.ui.surfaceAltBg,
-                      borderColor: activeSkin.ui.borderColor,
-                      color: activeSkin.ui.textPrimary,
-                    }}
-                  />
+                  <div className="relative">
+                    <textarea
+                      rows={3}
+                      data-testid="remix-prompt-input"
+                      value={remixDirection}
+                      onChange={(e) => setRemixDirection(e.target.value)}
+                      placeholder="描述你希望如何再创作这首曲子（例如：保留主旋律但改为赛博朋克电音或国风交响）..."
+                      className="skin-btn w-full p-3 pr-20 text-xs sm:text-sm outline-none resize-none"
+                      style={{
+                        backgroundColor: activeSkin.ui.surfaceAltBg,
+                        borderColor: activeSkin.ui.borderColor,
+                        color: activeSkin.ui.textPrimary,
+                      }}
+                    />
+                    {remixDirection.length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="clear-remix-prompt-btn"
+                        onClick={() => setRemixDirection('')}
+                        aria-label="一键清空 Remix 提示词"
+                        className="skin-btn absolute top-2 right-2 h-7 px-2 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        style={{
+                          backgroundColor: activeSkin.ui.surfaceBg,
+                          borderColor: activeSkin.ui.borderColor,
+                          color: activeSkin.ui.textMuted,
+                        }}
+                      >
+                        <Eraser className="w-3 h-3" />
+                        <span>清空</span>
+                      </button>
+                    )}
+                  </div>
 
                   {preparingRemix && remixSlowSec !== null && (
                     <div className="flex items-center justify-between gap-2 text-xs" style={{ color: '#fbbf24' }}>
@@ -2133,18 +2653,38 @@ export function AiWorkshopView({
                     </div>
                   )}
 
-                  <textarea
-                    rows={3}
-                    value={musicPrompt}
-                    onChange={(e) => setMusicPrompt(e.target.value)}
-                    placeholder="可选补充文字引导（例如：为这张落日照片创作一段温暖且节奏感强烈的城市流行曲）..."
-                    className="skin-btn w-full p-3 text-xs sm:text-sm outline-none resize-none"
-                    style={{
-                      backgroundColor: activeSkin.ui.surfaceAltBg,
-                      borderColor: activeSkin.ui.borderColor,
-                      color: activeSkin.ui.textPrimary,
-                    }}
-                  />
+                  <div className="relative">
+                    <textarea
+                      rows={3}
+                      data-testid="image-music-prompt-input"
+                      value={musicPrompt}
+                      onChange={(e) => setMusicPrompt(e.target.value)}
+                      placeholder="可选补充文字引导（例如：为这张落日照片创作一段温暖且节奏感强烈的城市流行曲）..."
+                      className="skin-btn w-full p-3 pr-20 text-xs sm:text-sm outline-none resize-none"
+                      style={{
+                        backgroundColor: activeSkin.ui.surfaceAltBg,
+                        borderColor: activeSkin.ui.borderColor,
+                        color: activeSkin.ui.textPrimary,
+                      }}
+                    />
+                    {musicPrompt.length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="clear-image-music-prompt-btn"
+                        onClick={() => setMusicPrompt('')}
+                        aria-label="一键清空图片作曲提示词"
+                        className="skin-btn absolute top-2 right-2 h-7 px-2 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        style={{
+                          backgroundColor: activeSkin.ui.surfaceBg,
+                          borderColor: activeSkin.ui.borderColor,
+                          color: activeSkin.ui.textMuted,
+                        }}
+                      >
+                        <Eraser className="w-3 h-3" />
+                        <span>清空</span>
+                      </button>
+                    )}
+                  </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <button

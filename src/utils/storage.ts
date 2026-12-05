@@ -751,3 +751,87 @@ export function exportTextFileCrossPlatform(
   triggerFileDownload(new Blob([content], { type: mimeType }), filename);
   return 'download';
 }
+
+// --- Song Embedding Vector Local Store ---
+
+const SONG_EMBEDDINGS_KEY = 'rhythm_tiles_song_embeddings_v1';
+
+export interface SongEmbeddingRecord {
+  stageId: string;
+  vector: number[];
+  model: string;
+  textPreview: string;
+  updatedAt: number;
+}
+
+export function buildSongEmbeddingText(stage: StageConfig): string {
+  const parts = [
+    `曲名: ${stage.title}`,
+    stage.subtitle ? `简介: ${stage.subtitle}` : '',
+    stage.category ? `分类: ${stage.category}` : '',
+    `BPM: ${stage.bpm}`,
+    stage.composerTag ? `来源: ${stage.composerTag}` : '',
+    stage.aiPrompt ? `创作提示词: ${stage.aiPrompt.slice(0, 600)}` : '',
+    stage.lyrics ? `歌词: ${stage.lyrics.slice(0, 600)}` : '',
+  ].filter(Boolean);
+  return parts.join('\n').slice(0, 2000);
+}
+
+export function loadSongEmbeddings(): Record<string, SongEmbeddingRecord> {
+  const storage = safeLocalStorage();
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(SONG_EMBEDDINGS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, SongEmbeddingRecord>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveSongEmbedding(record: SongEmbeddingRecord): Record<string, SongEmbeddingRecord> {
+  const prev = loadSongEmbeddings();
+  const next = { ...prev, [record.stageId]: record };
+  const storage = safeLocalStorage();
+  if (storage) {
+    try {
+      storage.setItem(SONG_EMBEDDINGS_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore quota errors
+    }
+  }
+  return next;
+}
+
+export function deleteSongEmbedding(stageId: string): void {
+  const prev = loadSongEmbeddings();
+  if (!(stageId in prev)) return;
+  const next = { ...prev };
+  delete next[stageId];
+  const storage = safeLocalStorage();
+  if (storage) {
+    try {
+      storage.setItem(SONG_EMBEDDINGS_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore quota errors
+    }
+  }
+}
+
+export function cosineSimilarity(a: number[], b: number[]): number {
+  const len = Math.min(a.length, b.length);
+  if (len === 0) return 0;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < len; i += 1) {
+    const va = a[i];
+    const vb = b[i];
+    dot += va * vb;
+    normA += va * va;
+    normB += vb * vb;
+  }
+  const denom = Math.sqrt(normA) * Math.sqrt(normB);
+  return denom > 0 ? dot / denom : 0;
+}

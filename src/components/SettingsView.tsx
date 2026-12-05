@@ -29,8 +29,12 @@ import {
   formatErrorLogsAsJson,
   formatErrorLogsAsText,
   getErrorLogs,
+  getLogLevel,
+  logAppDebug,
+  setLogLevel,
   subscribeErrorLogs,
   type ErrorLogEntry,
+  type ErrorLogLevel,
 } from '../utils/errorLogger';
 import { exportTextFileCrossPlatform } from '../utils/storage';
 import {
@@ -102,6 +106,7 @@ export function SettingsView({
   const [prefDraft, setPrefDraft] = useState(userMusicPreference.summary);
   const [prefNotice, setPrefNotice] = useState<string | null>(null);
   const [errorLogs, setErrorLogs] = useState<ErrorLogEntry[]>(() => getErrorLogs());
+  const [logLevel, setLogLevelState] = useState<ErrorLogLevel>(() => getLogLevel());
   const [logNotice, setLogNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -111,6 +116,7 @@ export function SettingsView({
   useEffect(() => {
     return subscribeErrorLogs(() => {
       setErrorLogs(getErrorLogs());
+      setLogLevelState(getLogLevel());
     });
   }, []);
 
@@ -889,6 +895,45 @@ export function SettingsView({
             </div>
           )}
 
+          {/* Selectable Log Level */}
+          <div
+            className="skin-card p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+            style={{ backgroundColor: skin.ui.surfaceAltBg }}
+          >
+            <div style={{ color: skin.ui.textMuted }}>
+              <strong style={{ color: skin.ui.textPrimary }}>日志记录等级：</strong>
+              <span>{logLevel === 'debug' ? '记录全部调试、信息、警告与报错' : `仅记录 ${logLevel.toUpperCase()} 及以上级别`}</span>
+            </div>
+            <div className="flex items-center gap-1" data-testid="log-level-selector">
+              {(['debug', 'info', 'warn', 'error'] as const).map((lvl) => {
+                const active = logLevel === lvl;
+                return (
+                  <button
+                    key={lvl}
+                    type="button"
+                    data-testid={`log-level-${lvl}`}
+                    onClick={() => {
+                      setLogLevel(lvl);
+                      setLogLevelState(lvl);
+                      if (lvl === 'debug') {
+                        logAppDebug('settings.logger', '已切换日志等级为 DEBUG，后续将记录嵌入向量与详细调试日志。');
+                      }
+                      setLogNotice(`日志等级已切换为 ${lvl.toUpperCase()}。`);
+                    }}
+                    className="skin-btn h-7 px-2 text-[11px] font-mono-num font-bold uppercase cursor-pointer"
+                    style={{
+                      backgroundColor: active ? skin.ui.accentHex : skin.ui.surfaceBg,
+                      borderColor: active ? skin.ui.accentHex : skin.ui.borderColor,
+                      color: active ? skin.ui.accentTextHex : skin.ui.textMuted,
+                    }}
+                  >
+                    {lvl}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {errorLogs.length === 0 ? (
             <div
               className="skin-card p-3 text-xs text-center"
@@ -907,7 +952,16 @@ export function SettingsView({
                   <div className="flex items-center justify-between gap-2">
                     <span
                       className="font-mono-num font-bold"
-                      style={{ color: entry.level === 'error' ? '#f87171' : '#fbbf24' }}
+                      style={{
+                        color:
+                          entry.level === 'error'
+                            ? '#f87171'
+                            : entry.level === 'warn'
+                              ? '#fbbf24'
+                              : entry.level === 'debug'
+                                ? '#38bdf8'
+                                : '#34d399',
+                      }}
                     >
                       [{entry.level.toUpperCase()}] {entry.source}
                       {entry.code ? ` (${entry.code})` : ''}

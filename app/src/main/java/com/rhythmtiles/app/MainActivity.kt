@@ -358,6 +358,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun embedText(requestId: String?, requestJson: String?) {
+            val safeId = requestId?.trim().orEmpty()
+            if (!safeRequestIdRegex.matches(safeId)) return
+            nativeLyriaService.embedTextAsync(safeId, requestJson.orEmpty()) { resultJson ->
+                dispatchAsyncResult(safeId, resultJson)
+            }
+        }
+
+        @JavascriptInterface
         fun generateRogueIdea(requestId: String?, requestJson: String?) {
             val safeId = requestId?.trim().orEmpty()
             if (!safeRequestIdRegex.matches(safeId)) return

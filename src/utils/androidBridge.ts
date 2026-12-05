@@ -42,6 +42,7 @@ interface NativeLyriaBridge {
   enhanceMusicPrompt?: (requestId: string, requestJson: string) => void;
   buildRemixBlueprint?: (requestId: string, requestJson: string) => void;
   generateRogueIdea?: (requestId: string, requestJson: string) => void;
+  embedText?: (requestId: string, requestJson: string) => void;
   startRealtimeMusic?: (sessionId: string, requestJson: string) => void;
   sendRealtimeMusicCommand?: (commandJson: string) => void;
   stopRealtimeMusic?: () => void;
@@ -106,6 +107,8 @@ interface NativeCallbackPayload {
   summary?: string;
   likedKeywords?: string[];
   dislikedKeywords?: string[];
+  embedding?: number[];
+  dimensions?: number;
 }
 
 export interface LyriaImageInput {
@@ -1053,6 +1056,90 @@ export async function generateSkinBackdropImage(
     dataUrl: `data:${mime};base64,${parsed.data.imageBase64}`,
     mimeType: mime,
     model: parsed.data.model || req.model || 'gemini-nano-banana-2.1',
+  };
+}
+
+export async function embedTextWithGemini(
+  req: {
+    text: string;
+    model?: string;
+    outputDimensionality?: number;
+    userApiKey?: string;
+  },
+  control?: AiRequestControlOptions,
+): Promise<{ embedding: number[]; model: string; dimensions: number }> {
+  const cleanText = req.text.trim().slice(0, 4000);
+  const model = req.model?.trim() || 'gemini-embedding-001';
+  const outputDimensionality = req.outputDimensionality ?? 256;
+
+  const nativeBridge = getNativeBridge();
+  if (nativeBridge && typeof nativeBridge.embedText === 'function') {
+    const resp = await invokeNativeAsync(
+      'embed',
+      (requestId) =>
+        nativeBridge.embedText!(
+          requestId,
+          JSON.stringify({
+            text: cleanText,
+            model,
+            outputDimensionality,
+            apiKeyOverride: req.userApiKey?.trim() ?? '',
+          }),
+        ),
+      35_000,
+      '嵌入向量计算超时，请重试。',
+      control,
+    );
+    if (!resp.ok || !Array.isArray(resp.embedding) || resp.embedding.length === 0) {
+      if (resp.code === 'ABORTED') throw new AiRequestCancelledError(resp.error);
+      const err = new Error(resp.error || 'Android 原生嵌入计算失败。');
+      logAppError('embedText.native', err, { code: resp.code });
+      throw err;
+    }
+    return {
+      embedding: resp.embedding,
+      model: resp.model || model,
+      dimensions: resp.dimensions ?? resp.embedding.length,
+    };
+  }
+
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (req.userApiKey?.trim()) headers['x-user-gemini-key'] = req.userApiKey.trim();
+
+  const resp = await fetchWithControl(
+    'embedText.web',
+    '/api/ai/embed-text',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        text: cleanText,
+        model,
+        outputDimensionality,
+      }),
+    },
+    control,
+  );
+  const parsed = await parseJsonResponseSafely<{
+    embedding?: number[];
+    model?: string;
+    dimensions?: number;
+    error?: string;
+  }>(resp);
+  if (!parsed.ok) {
+    const err = new Error(`嵌入接口返回异常（HTTP ${resp.status}）。`);
+    logAppError('embedText.web', err, { code: parsed.reason });
+    throw err;
+  }
+  if (!resp.ok || !Array.isArray(parsed.data.embedding) || parsed.data.embedding.length === 0) {
+    const err = new Error(parsed.data.error || `嵌入计算失败 (${resp.status})`);
+    logAppError('embedText.web', err, { code: `HTTP_${resp.status}` });
+    throw err;
+  }
+  return {
+    embedding: parsed.data.embedding,
+    model: parsed.data.model || model,
+    dimensions: parsed.data.dimensions ?? parsed.data.embedding.length,
   };
 }
 

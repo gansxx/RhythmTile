@@ -88,6 +88,7 @@ import type {
 import {
   classifyMusicWithDecisionModel,
   createRealtimeMusicBridge,
+  embedTextWithGemini,
   fetchBackendHealth,
   generateAiSkinPack,
   generateRogueStyleIdea,
@@ -101,11 +102,13 @@ import {
   type RealtimeMusicSessionHandle,
 } from './utils/androidBridge';
 import { audioPlayer } from './utils/audioPlayer';
-import { logAppError } from './utils/errorLogger';
+import { logAppDebug, logAppError } from './utils/errorLogger';
 import {
   appendScoreRecord,
+  buildSongEmbeddingText,
   clearScoreRecords,
   deletePersistedCustomTrack,
+  deleteSongEmbedding,
   getPersistedCustomTrack,
   loadActiveSkinId,
   loadAiProviderPrefs,
@@ -128,6 +131,7 @@ import {
   savePlayerProgress,
   saveRogueBestDepth,
   saveSkinBackdropImage,
+  saveSongEmbedding,
   saveTrackMetaOverrides,
   saveUserMusicPreference,
   triggerFileDownload,
@@ -1337,6 +1341,7 @@ export default function App() {
       customAudioBytesRef.current.delete(stageId);
       customAudioMimeRef.current.delete(stageId);
       void deletePersistedCustomTrack(stageId);
+      deleteSongEmbedding(stageId);
 
       setStages((prev) => {
         const filtered = prev.filter((s) => s.id !== stageId);
@@ -1968,6 +1973,34 @@ export default function App() {
           };
 
           handleAdoptTrack(newStage, decoded.audioBuffer, decoded.rawBytes, res.mimeType, false);
+
+          // Automatically compute and store song embedding vector locally
+          void (async () => {
+            try {
+              const textToEmbed = buildSongEmbeddingText(newStage);
+              const embRes = await embedTextWithGemini({
+                text: textToEmbed,
+                userApiKey: sessionGeminiKey,
+              });
+              saveSongEmbedding({
+                stageId: newStage.id,
+                vector: embRes.embedding,
+                model: embRes.model,
+                textPreview: textToEmbed.slice(0, 120),
+                updatedAt: Date.now(),
+              });
+              logAppDebug(
+                'embedding.song',
+                `调用嵌入模型计算向量存入本地成功：「${newStage.title}」(${embRes.model}, ${embRes.dimensions}维)`,
+              );
+            } catch (embErr) {
+              logAppDebug(
+                'embedding.song',
+                `自动计算歌曲嵌入向量跳过或失败：「${newStage.title}」- ${embErr instanceof Error ? embErr.message : String(embErr)}`,
+              );
+            }
+          })();
+
           updateBgJob(jobId, {
             status: 'done',
             isSlow: false,

@@ -13,6 +13,7 @@ import {
   Loader2,
   Play,
   Plus,
+  Search,
   Sparkles,
   Tag,
   ThumbsDown,
@@ -44,8 +45,19 @@ import type {
   RemixStyleId,
   StageConfig,
 } from '../game/types';
-import { classifyMusicWithDecisionModel } from '../utils/androidBridge';
+import {
+  classifyMusicWithDecisionModel,
+  embedTextWithGemini,
+} from '../utils/androidBridge';
 import { audioPlayer } from '../utils/audioPlayer';
+import { logAppDebug } from '../utils/errorLogger';
+import {
+  buildSongEmbeddingText,
+  cosineSimilarity,
+  loadSongEmbeddings,
+  saveSongEmbedding,
+  type SongEmbeddingRecord,
+} from '../utils/storage';
 
 interface MusicLibraryViewProps {
   stages: StageConfig[];
@@ -136,6 +148,16 @@ export function MusicLibraryView({
   const [remixRatio, setRemixRatio] = useState<RatioScalePreset>(defaultRatioScale);
   const [remixTitle, setRemixTitle] = useState('');
 
+  // Search & Vector Search state
+  const [searchMode, setSearchMode] = useState<'name' | 'vector'>('name');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [vectorScores, setVectorScores] = useState<Record<string, number> | null>(null);
+  const [vectorSearching, setVectorSearching] = useState(false);
+  const [indexingVectors, setIndexingVectors] = useState(false);
+  const [embeddingsMap, setEmbeddingsMap] = useState<Record<string, SongEmbeddingRecord>>(() =>
+    loadSongEmbeddings(),
+  );
+
   // Async action statuses
   const [importing, setImporting] = useState(false);
   const [classifyingId, setClassifyingId] = useState<string | null>(null);
@@ -144,17 +166,113 @@ export function MusicLibraryView({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  const indexedCount = useMemo(
+    () => stages.filter((s) => Boolean(embeddingsMap[s.id])).length,
+    [stages, embeddingsMap],
+  );
+
   const filteredStages = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
     const matched = stages.filter((st) => {
-      if (filter.type === 'all') return true;
-      if (filter.type === 'favorites') return Boolean(st.favorite);
-      if (filter.type === 'remixes') return Boolean(st.remixOfId);
-      if (filter.type === 'folder') return Boolean(st.folderIds?.includes(filter.folderId));
-      if (filter.type === 'category') return st.category === filter.category;
+      if (filter.type === 'favorites' && !st.favorite) return false;
+      if (filter.type === 'remixes' && !st.remixOfId) return false;
+      if (filter.type === 'folder' && !st.folderIds?.includes(filter.folderId)) return false;
+      if (filter.type === 'category' && st.category !== filter.category) return false;
+      if (searchMode === 'name' && q) {
+        const hay = `${st.title} ${st.subtitle} ${st.composerTag} ${st.aiPrompt ?? ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      if (searchMode === 'vector' && vectorScores) {
+        if (!(st.id in vectorScores)) return false;
+      }
       return true;
     });
+    if (searchMode === 'vector' && vectorScores) {
+      return [...matched].sort((a, b) => (vectorScores[b.id] ?? 0) - (vectorScores[a.id] ?? 0));
+    }
     return sortStagesNewestFirst(matched);
-  }, [stages, filter]);
+  }, [stages, filter, searchMode, searchQuery, vectorScores]);
+
+  const handleRunVectorSearch = async () => {
+    const q = searchQuery.trim();
+    if (!q) {
+      setVectorScores(null);
+      return;
+    }
+    const latestMap = loadSongEmbeddings();
+    setEmbeddingsMap(latestMap);
+    const indexedIds = Object.keys(latestMap);
+    if (indexedIds.length === 0) {
+      setErrorMessage('本地尚无歌曲向量索引，请先点击“补全曲库向量”或生成一首 AI 新曲。');
+      return;
+    }
+    setVectorSearching(true);
+    setErrorMessage(null);
+    setStatusMessage(`正在调用嵌入模型检索「${q}」...`);
+    try {
+      const qEmb = await embedTextWithGemini({
+        text: q,
+        userApiKey: sessionGeminiKey,
+      });
+      const scores: Record<string, number> = {};
+      for (const st of stages) {
+        const rec = latestMap[st.id];
+        if (rec && Array.isArray(rec.vector) && rec.vector.length > 0) {
+          scores[st.id] = cosineSimilarity(qEmb.embedding, rec.vector);
+        }
+      }
+      setVectorScores(scores);
+      logAppDebug(
+        'embedding.search',
+        `向量搜曲完成：「${q}」，匹配 ${Object.keys(scores).length} 首已索引曲目`,
+      );
+      setStatusMessage(`已完成语义向量搜曲（匹配 ${Object.keys(scores).length} 首曲目）。`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : '向量搜索失败。');
+    } finally {
+      setVectorSearching(false);
+    }
+  };
+
+  const handleIndexMissingEmbeddings = async () => {
+    const latestMap = loadSongEmbeddings();
+    const missing = stages.filter((s) => !latestMap[s.id]);
+    if (missing.length === 0) {
+      setStatusMessage('当前曲库所有曲目均已生成本地嵌入向量。');
+      return;
+    }
+    setIndexingVectors(true);
+    setErrorMessage(null);
+    let successCount = 0;
+    try {
+      for (const st of missing.slice(0, 12)) {
+        setStatusMessage(`正在为「${st.title}」计算嵌入向量 (${successCount + 1}/${Math.min(missing.length, 12)})...`);
+        const textToEmbed = buildSongEmbeddingText(st);
+        const embRes = await embedTextWithGemini({
+          text: textToEmbed,
+          userApiKey: sessionGeminiKey,
+        });
+        const nextMap = saveSongEmbedding({
+          stageId: st.id,
+          vector: embRes.embedding,
+          model: embRes.model,
+          textPreview: textToEmbed.slice(0, 120),
+          updatedAt: Date.now(),
+        });
+        setEmbeddingsMap(nextMap);
+        logAppDebug(
+          'embedding.song',
+          `调用嵌入模型计算向量存入本地成功：「${st.title}」(${embRes.model}, ${embRes.dimensions}维)`,
+        );
+        successCount += 1;
+      }
+      setStatusMessage(`已为 ${successCount} 首曲目生成并保存本地嵌入向量。`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : '批量计算歌曲向量失败。');
+    } finally {
+      setIndexingVectors(false);
+    }
+  };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -479,6 +597,138 @@ export function MusicLibraryView({
 
         {/* Folders & Categories Filter Shelf */}
         <section className="skin-panel p-3.5 space-y-3">
+          {/* Name Search & AI Vector Search Bar */}
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div
+                className="inline-flex p-0.5 border-solid"
+                style={{
+                  backgroundColor: skin.ui.surfaceAltBg,
+                  borderColor: skin.ui.borderColor,
+                  borderWidth: `${skin.ui.borderWidthPx}px`,
+                  borderRadius: `${Math.min(10, skin.ui.borderRadiusPx)}px`,
+                }}
+              >
+                <button
+                  type="button"
+                  data-testid="music-search-mode-name"
+                  onClick={() => {
+                    setSearchMode('name');
+                    setVectorScores(null);
+                  }}
+                  className="h-7 px-2.5 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                  style={{
+                    borderRadius: `${Math.max(0, Math.min(8, skin.ui.borderRadiusPx - 2))}px`,
+                    backgroundColor: searchMode === 'name' ? skin.ui.accentHex : 'transparent',
+                    color: searchMode === 'name' ? skin.ui.accentTextHex : skin.ui.textMuted,
+                  }}
+                >
+                  <Search className="w-3 h-3" />
+                  <span>名称搜索</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="music-search-mode-vector"
+                  onClick={() => {
+                    setSearchMode('vector');
+                    setEmbeddingsMap(loadSongEmbeddings());
+                  }}
+                  className="h-7 px-2.5 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                  style={{
+                    borderRadius: `${Math.max(0, Math.min(8, skin.ui.borderRadiusPx - 2))}px`,
+                    backgroundColor: searchMode === 'vector' ? skin.ui.accentHex : 'transparent',
+                    color: searchMode === 'vector' ? skin.ui.accentTextHex : skin.ui.textMuted,
+                  }}
+                >
+                  <Sparkles className="w-3 h-3" />
+                  <span>AI 向量搜曲</span>
+                </button>
+              </div>
+
+              {searchMode === 'vector' && (
+                <div className="flex items-center gap-2 text-[11px]" style={{ color: skin.ui.textMuted }}>
+                  <span>
+                    已索引 <strong style={{ color: skin.ui.accentHex }}>{indexedCount}/{stages.length}</strong>
+                  </span>
+                  {indexedCount < stages.length && (
+                    <button
+                      type="button"
+                      data-testid="index-missing-vectors-btn"
+                      disabled={indexingVectors}
+                      onClick={() => void handleIndexMissingEmbeddings()}
+                      className="skin-btn h-7 px-2 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                      style={{
+                        backgroundColor: skin.ui.surfaceAltBg,
+                        borderColor: skin.ui.accentHex,
+                        color: skin.ui.accentHex,
+                      }}
+                    >
+                      {indexingVectors ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                      <span>补全曲库向量</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="flex gap-1.5">
+              <div className="relative flex-1">
+                <Search
+                  className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  style={{ color: skin.ui.textMuted }}
+                />
+                <input
+                  type="text"
+                  data-testid="music-library-search-input"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && searchMode === 'vector') {
+                      void handleRunVectorSearch();
+                    }
+                  }}
+                  placeholder={
+                    searchMode === 'vector'
+                      ? '输入心情、风格或场景描述进行语义向量搜曲（如：深夜放松的钢琴曲）...'
+                      : '搜索曲库名称、风格标签或提示词...'
+                  }
+                  className="skin-btn w-full h-9 pl-8 pr-8 text-xs outline-none"
+                  style={{
+                    backgroundColor: skin.ui.surfaceAltBg,
+                    borderColor: skin.ui.borderColor,
+                    color: skin.ui.textPrimary,
+                  }}
+                />
+                {searchQuery.length > 0 && (
+                  <button
+                    type="button"
+                    aria-label="清空曲库搜索"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setVectorScores(null);
+                    }}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 cursor-pointer opacity-75 hover:opacity-100"
+                    style={{ color: skin.ui.textMuted }}
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+              {searchMode === 'vector' && (
+                <button
+                  type="button"
+                  data-testid="run-vector-search-btn"
+                  disabled={vectorSearching || !searchQuery.trim()}
+                  onClick={() => void handleRunVectorSearch()}
+                  className="skin-accent-btn h-9 px-3 text-xs font-extrabold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                >
+                  {vectorSearching ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
+                  <span>向量搜索</span>
+                </button>
+              )}
+            </div>
+          </div>
+
           {/* Primary views + Custom Folders */}
           <div className="flex flex-wrap items-center gap-1.5">
             {(
@@ -746,6 +996,7 @@ export function MusicLibraryView({
               const isEditing = editingId === stage.id;
               const catMeta = stage.category ? MUSIC_CATEGORY_MAP[stage.category] : null;
               const canDelete = stage.source !== 'builtin' || Boolean(stage.remixOfId);
+              const simScore = searchMode === 'vector' && vectorScores ? vectorScores[stage.id] : undefined;
 
               return (
                 <article
@@ -797,10 +1048,22 @@ export function MusicLibraryView({
                         </div>
                       ) : (
                         <h3
-                          className="font-display text-sm sm:text-base font-extrabold truncate cursor-pointer"
+                          className="font-display text-sm sm:text-base font-extrabold truncate cursor-pointer flex items-center gap-1.5"
                           style={{ color: skin.ui.textPrimary }}
                         >
-                          {stage.title}
+                          <span className="truncate">{stage.title}</span>
+                          {typeof simScore === 'number' && (
+                            <span
+                              className="text-[10px] font-mono-num font-bold px-1.5 py-0.5 shrink-0"
+                              style={{
+                                backgroundColor: skin.ui.accentHex,
+                                color: skin.ui.accentTextHex,
+                                borderRadius: '4px',
+                              }}
+                            >
+                              相似度 {Math.max(0, Math.min(99, Math.round(simScore * 100)))}%
+                            </span>
+                          )}
                         </h3>
                       )}
 

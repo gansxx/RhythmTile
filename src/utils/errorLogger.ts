@@ -1,6 +1,6 @@
 import { APP_VERSION } from '../version';
 
-export type ErrorLogLevel = 'error' | 'warn' | 'info';
+export type ErrorLogLevel = 'debug' | 'info' | 'warn' | 'error';
 
 export interface ErrorLogEntry {
   id: string;
@@ -13,11 +13,57 @@ export interface ErrorLogEntry {
 }
 
 const ERROR_LOGS_KEY = 'rhythm_tiles_error_logs_v1';
-const MAX_ERROR_LOGS = 150;
+const LOG_LEVEL_KEY = 'rhythm_tiles_log_level_v1';
+const MAX_ERROR_LOGS = 200;
+
+const LOG_LEVEL_PRIORITY: Record<ErrorLogLevel, number> = {
+  debug: 0,
+  info: 1,
+  warn: 2,
+  error: 3,
+};
 
 let memoryLogs: ErrorLogEntry[] | null = null;
+let memoryLogLevel: ErrorLogLevel | null = null;
 const listeners = new Set<() => void>();
 let hooksInstalled = false;
+
+export function getLogLevel(): ErrorLogLevel {
+  if (memoryLogLevel) return memoryLogLevel;
+  const storage = safeStorage();
+  if (storage) {
+    try {
+      const raw = storage.getItem(LOG_LEVEL_KEY);
+      if (raw === 'debug' || raw === 'info' || raw === 'warn' || raw === 'error') {
+        memoryLogLevel = raw;
+        return raw;
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+  }
+  memoryLogLevel = 'info';
+  return memoryLogLevel;
+}
+
+export function setLogLevel(level: ErrorLogLevel): void {
+  memoryLogLevel = level;
+  const storage = safeStorage();
+  if (storage) {
+    try {
+      storage.setItem(LOG_LEVEL_KEY, level);
+    } catch {
+      // Ignore storage write errors
+    }
+  }
+  for (const fn of listeners) {
+    try {
+      fn();
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+}
 
 export function redactSensitiveText(input: string): string {
   if (!input) return '';
@@ -129,6 +175,9 @@ export function appendLogEntry(
     detail: norm.detail,
     code: extra?.code ?? norm.code,
   };
+  if (LOG_LEVEL_PRIORITY[level] < LOG_LEVEL_PRIORITY[getLogLevel()]) {
+    return entry;
+  }
   const next = [entry, ...readPersistedLogs()].slice(0, MAX_ERROR_LOGS);
   persistLogs(next);
   return entry;
@@ -148,6 +197,22 @@ export function logAppWarn(
   extra?: { detail?: string; code?: string },
 ): ErrorLogEntry {
   return appendLogEntry('warn', source, errOrMsg, extra);
+}
+
+export function logAppInfo(
+  source: string,
+  errOrMsg: unknown,
+  extra?: { detail?: string; code?: string },
+): ErrorLogEntry {
+  return appendLogEntry('info', source, errOrMsg, extra);
+}
+
+export function logAppDebug(
+  source: string,
+  errOrMsg: unknown,
+  extra?: { detail?: string; code?: string },
+): ErrorLogEntry {
+  return appendLogEntry('debug', source, errOrMsg, extra);
 }
 
 export function getErrorLogs(): ErrorLogEntry[] {

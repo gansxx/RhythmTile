@@ -179,6 +179,16 @@ class NativeLyriaService(
         }
     }
 
+    fun embedTextAsync(
+        requestId: String,
+        requestJson: String,
+        onComplete: (JSONObject) -> Unit
+    ) {
+        executor.execute {
+            onComplete(executeEmbedText(requestId, requestJson))
+        }
+    }
+
     fun checkUpdatesAsync(
         onComplete: (JSONObject) -> Unit
     ) {
@@ -798,29 +808,7 @@ class NativeLyriaService(
                 return errorJson("AI 背景生图失败 ($status)：${readStreamSafe(conn.errorStream).take(160)}", "HTTP_$status")
             }
             val parsed = JSONObject(readStreamSafe(conn.inputStream))
-            val outImg = parsed.optJSONObject("output_image")
-            var outData = outImg?.optString("data", "").orEmpty()
-            var outMime = outImg?.optString("mime_type", "").orEmpty()
-                .ifEmpty { outImg?.optString("mimeType", "").orEmpty() }
-                .ifEmpty { "image/png" }
-
-            if (outData.isEmpty()) {
-                val outputs = parsed.optJSONArray("outputs")
-                if (outputs != null) {
-                    for (i in 0 until outputs.length()) {
-                        val item = outputs.optJSONObject(i) ?: continue
-                        if (item.optString("type") == "image") {
-                            val d = item.optString("data", "")
-                            if (d.isNotEmpty()) {
-                                outData = d
-                                outMime = item.optString("mime_type", "")
-                                    .ifEmpty { item.optString("mimeType", "image/png") }
-                                break
-                            }
-                        }
-                    }
-                }
-            }
+            val (outData, outMime) = extractImageFromInteractionsResponse(parsed)
             if (outData.isEmpty()) {
                 return errorJson("生图模型未返回图像数据，请重试。", "EMPTY_IMAGE")
             }
@@ -837,6 +825,85 @@ class NativeLyriaService(
         } finally {
             unregisterConnection(requestId, conn)
         }
+    }
+
+    private fun extractImageFromInteractionsResponse(parsed: JSONObject): Pair<String, String> {
+        val outImg = parsed.optJSONObject("output_image")
+        var outData = outImg?.optString("data", "").orEmpty()
+        var outMime = outImg?.optString("mime_type", "").orEmpty()
+            .ifEmpty { outImg?.optString("mimeType", "").orEmpty() }
+            .ifEmpty { "image/png" }
+        if (outData.isNotEmpty()) return outData to outMime
+
+        val outputs = parsed.optJSONArray("outputs")
+        if (outputs != null) {
+            for (i in 0 until outputs.length()) {
+                val item = outputs.optJSONObject(i) ?: continue
+                if (item.optString("type") == "image") {
+                    val d = item.optString("data", "")
+                    if (d.isNotEmpty()) {
+                        outData = d
+                        outMime = item.optString("mime_type", "")
+                            .ifEmpty { item.optString("mimeType", "image/png") }
+                    }
+                } else {
+                    val inline = item.optJSONObject("inlineData")
+                    val d = inline?.optString("data", "").orEmpty()
+                    if (d.isNotEmpty()) {
+                        outData = d
+                        outMime = inline?.optString("mimeType", "image/png").orEmpty().ifEmpty { "image/png" }
+                    }
+                }
+            }
+        }
+        if (outData.isNotEmpty()) return outData to outMime
+
+        val steps = parsed.optJSONArray("steps")
+        if (steps != null) {
+            for (i in 0 until steps.length()) {
+                val step = steps.optJSONObject(i) ?: continue
+                val content = step.optJSONArray("content") ?: continue
+                for (j in 0 until content.length()) {
+                    val block = content.optJSONObject(j) ?: continue
+                    if (block.optString("type") == "image") {
+                        val d = block.optString("data", "")
+                        if (d.isNotEmpty()) {
+                            outData = d
+                            outMime = block.optString("mime_type", "")
+                                .ifEmpty { block.optString("mimeType", "image/png") }
+                        }
+                    } else {
+                        val inline = block.optJSONObject("inlineData")
+                        val d = inline?.optString("data", "").orEmpty()
+                        if (d.isNotEmpty()) {
+                            outData = d
+                            outMime = inline?.optString("mimeType", "image/png").orEmpty().ifEmpty { "image/png" }
+                        }
+                    }
+                }
+            }
+        }
+        if (outData.isNotEmpty()) return outData to outMime
+
+        val candidates = parsed.optJSONArray("candidates")
+        if (candidates != null) {
+            for (i in 0 until candidates.length()) {
+                val parts = candidates.optJSONObject(i)?.optJSONObject("content")?.optJSONArray("parts") ?: continue
+                for (j in 0 until parts.length()) {
+                    val part = parts.optJSONObject(j) ?: continue
+                    val inline = part.optJSONObject("inlineData") ?: part.optJSONObject("inline_data")
+                    val d = inline?.optString("data", "").orEmpty()
+                    if (d.isNotEmpty()) {
+                        outData = d
+                        outMime = inline?.optString("mimeType", "")
+                            .orEmpty()
+                            .ifEmpty { inline?.optString("mime_type", "image/png").orEmpty() }
+                            .ifEmpty { "image/png" }
+                    }
+                }
+            }
+        }
+        return outData to outMime
     }
 
     private fun executePreferenceUpdate(requestId: String, requestJson: String): JSONObject {
@@ -1081,6 +1148,77 @@ class NativeLyriaService(
             JSONObject(extractJsonSlice(text))
         } catch (_: Exception) {
             null
+        } finally {
+            unregisterConnection(requestId, conn)
+        }
+    }
+
+    private fun executeEmbedText(requestId: String, requestJson: String): JSONObject {
+        val req = try {
+            JSONObject(requestJson)
+        } catch (_: Exception) {
+            return errorJson("嵌入向量请求参数无效。", "INVALID_REQUEST")
+        }
+        val overrideKey = req.optString("apiKeyOverride", "").trim()
+        val apiKey = if (overrideKey.isNotEmpty()) overrideKey else keyStore.readApiKeyForNativeUse().orEmpty()
+        if (apiKey.isEmpty()) {
+            return errorJson("未配置 Gemini API Key，无法调用嵌入模型。", "API_KEY_MISSING")
+        }
+        val text = req.optString("text", "").trim().take(4000)
+        if (text.isEmpty()) {
+            return errorJson("嵌入文本不能为空。", "INVALID_PROMPT")
+        }
+        val model = req.optString("model", "gemini-embedding-001").trim()
+            .ifEmpty { "gemini-embedding-001" }
+        val outputDim = req.optInt("outputDimensionality", 256).coerceIn(128, 3072)
+
+        val body = JSONObject()
+            .put("model", "models/$model")
+            .put(
+                "content",
+                JSONObject().put(
+                    "parts",
+                    org.json.JSONArray().put(JSONObject().put("text", text))
+                )
+            )
+            .put("outputDimensionality", outputDim)
+
+        var conn: HttpsURLConnection? = null
+        return try {
+            conn = (URL("$GEMINI_API_BASE/$model:embedContent").openConnection() as HttpsURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = 30_000
+                doInput = true
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("x-goog-api-key", apiKey)
+                setRequestProperty("User-Agent", "aistudio-build")
+            }
+            registerConnection(requestId, conn)
+            OutputStreamWriter(conn.outputStream, StandardCharsets.UTF_8).use {
+                it.write(body.toString())
+                it.flush()
+            }
+            val status = conn.responseCode
+            if (status !in 200..299) {
+                return errorJson("嵌入模型调用失败 ($status)：${readStreamSafe(conn.errorStream).take(160)}", "HTTP_$status")
+            }
+            val parsed = JSONObject(readStreamSafe(conn.inputStream))
+            val values = parsed.optJSONObject("embedding")?.optJSONArray("values")
+            if (values == null || values.length() == 0) {
+                return errorJson("嵌入模型未返回有效向量。", "EMPTY_EMBEDDING")
+            }
+            JSONObject()
+                .put("ok", true)
+                .put("embedding", values)
+                .put("model", model)
+                .put("dimensions", values.length())
+        } catch (e: Exception) {
+            if (cancelledRequestIds.remove(requestId)) {
+                return errorJson("已提前结束请求。", "ABORTED")
+            }
+            errorJson("Android 原生嵌入计算失败：${e.localizedMessage?.take(140) ?: "网络错误"}", "EMBED_ERROR")
         } finally {
             unregisterConnection(requestId, conn)
         }

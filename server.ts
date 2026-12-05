@@ -1249,19 +1249,80 @@ async function startServer() {
 
       const data = JSON.parse(rawText) as {
         output_image?: { data?: string; mime_type?: string; mimeType?: string };
-        outputs?: Array<{ type?: string; data?: string; mime_type?: string; mimeType?: string }>;
+        outputs?: Array<{
+          type?: string;
+          data?: string;
+          mime_type?: string;
+          mimeType?: string;
+          inlineData?: { data?: string; mimeType?: string };
+        }>;
+        steps?: Array<{
+          type?: string;
+          content?: Array<{
+            type?: string;
+            data?: string;
+            mime_type?: string;
+            mimeType?: string;
+            inlineData?: { data?: string; mimeType?: string };
+          }>;
+        }>;
+        candidates?: Array<{
+          content?: {
+            parts?: Array<{
+              inlineData?: { data?: string; mimeType?: string };
+              inline_data?: { data?: string; mime_type?: string };
+            }>;
+          };
+        }>;
       };
-      let outData = data.output_image?.data;
+      let outData = data.output_image?.data || '';
       let outMime = data.output_image?.mime_type || data.output_image?.mimeType || 'image/png';
+
       if (!outData && Array.isArray(data.outputs)) {
         for (const item of data.outputs) {
           if (item?.type === 'image' && item?.data) {
             outData = item.data;
             outMime = item.mime_type || item.mimeType || 'image/png';
-            break;
+          } else if (item?.inlineData?.data) {
+            outData = item.inlineData.data;
+            outMime = item.inlineData.mimeType || 'image/png';
           }
         }
       }
+
+      if (!outData && Array.isArray(data.steps)) {
+        for (const step of data.steps) {
+          if (!Array.isArray(step?.content)) continue;
+          for (const block of step.content) {
+            if (block?.type === 'image' && block?.data) {
+              outData = block.data;
+              outMime = block.mime_type || block.mimeType || 'image/png';
+            } else if (block?.inlineData?.data) {
+              outData = block.inlineData.data;
+              outMime = block.inlineData.mimeType || 'image/png';
+            }
+          }
+        }
+      }
+
+      if (!outData && Array.isArray(data.candidates)) {
+        for (const cand of data.candidates) {
+          const parts = cand?.content?.parts;
+          if (!Array.isArray(parts)) continue;
+          for (const part of parts) {
+            const inline = part?.inlineData;
+            const inlineSnake = part?.inline_data;
+            if (inline?.data) {
+              outData = inline.data;
+              outMime = inline.mimeType || 'image/png';
+            } else if (inlineSnake?.data) {
+              outData = inlineSnake.data;
+              outMime = inlineSnake.mime_type || 'image/png';
+            }
+          }
+        }
+      }
+
       if (!outData) {
         res.status(502).json({ error: '生图模型未返回图像数据，请重试。', code: 'EMPTY_IMAGE' });
         return;
@@ -1276,6 +1337,90 @@ async function startServer() {
       if (res.headersSent) return;
       const msg = err instanceof Error ? err.message : '请求失败';
       res.status(502).json({ error: `AI 背景生图失败：${msg}`, code: 'IMAGE_GEN_FAILED' });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  // 3.5 Text Embedding API (gemini-embedding-001) for Song Vector Search
+  app.post('/api/ai/embed-text', async (req: Request, res: Response) => {
+    const { key: apiKey } = resolveRequestApiKey(req);
+    if (!apiKey) {
+      res.status(401).json({ error: '未配置 Gemini API Key，无法调用嵌入模型。' });
+      return;
+    }
+    const rawBody = (req.body ?? {}) as {
+      text?: unknown;
+      model?: unknown;
+      outputDimensionality?: unknown;
+    };
+    const text = typeof rawBody.text === 'string' ? rawBody.text.trim().slice(0, 4000) : '';
+    if (!text) {
+      res.status(400).json({ error: '嵌入文本不能为空。' });
+      return;
+    }
+    const model =
+      typeof rawBody.model === 'string' && rawBody.model.trim()
+        ? rawBody.model.trim()
+        : 'gemini-embedding-001';
+    const rawDim = Number(rawBody.outputDimensionality);
+    const outputDimensionality =
+      Number.isFinite(rawDim) && rawDim >= 128 && rawDim <= 3072 ? Math.round(rawDim) : 256;
+
+    const controller = new AbortController();
+    req.on('close', () => controller.abort());
+    const timer = setTimeout(() => controller.abort(), 30_000);
+
+    try {
+      const upstream = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:embedContent`,
+        {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+            'User-Agent': 'aistudio-build',
+          },
+          body: JSON.stringify({
+            model: `models/${model}`,
+            content: { parts: [{ text }] },
+            outputDimensionality,
+          }),
+        },
+      );
+
+      const rawText = await upstream.text();
+      if (!upstream.ok) {
+        let msg = `嵌入模型返回异常 (${upstream.status})`;
+        try {
+          const parsedErr = JSON.parse(rawText) as { error?: { message?: string } };
+          if (parsedErr?.error?.message) msg = parsedErr.error.message;
+        } catch {
+          // ignore
+        }
+        res.status(upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502).json({
+          error: `嵌入计算失败：${msg}`,
+        });
+        return;
+      }
+
+      const data = JSON.parse(rawText) as { embedding?: { values?: number[] } };
+      const values = data?.embedding?.values;
+      if (!Array.isArray(values) || values.length === 0) {
+        res.status(502).json({ error: '嵌入模型未返回有效向量。', code: 'EMPTY_EMBEDDING' });
+        return;
+      }
+
+      res.json({
+        embedding: values,
+        model,
+        dimensions: values.length,
+      });
+    } catch (err: unknown) {
+      if (res.headersSent) return;
+      const msg = err instanceof Error ? err.message : '请求失败';
+      res.status(502).json({ error: `嵌入计算失败：${msg}` });
     } finally {
       clearTimeout(timer);
     }
